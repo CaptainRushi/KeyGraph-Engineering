@@ -1,0 +1,3 @@
+[mcp_servers.kge]
+command = "python3"
+args = [".kge/kge/mcp_server.py"]
