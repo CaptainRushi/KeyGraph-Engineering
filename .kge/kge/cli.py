@@ -1,11 +1,7 @@
 """Read Codex lifecycle hook JSON on stdin and write hook JSON on stdout."""
 
-from contextlib import closing
 import json
 from pathlib import Path
-import re
-import shlex
-import sqlite3
 import sys
 import time
 
@@ -13,12 +9,41 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "kge"
 
+_fast_payload = None
+if __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("hook-"):
+    _root = Path(__file__).resolve().parents[2]
+    if (_root / ".kge" / "hook.sock").is_socket():
+        from . import daemon
+
+        _client = daemon.connect(_root)
+        if _client:
+            try:
+                _fast_payload = sys.stdin.buffer.read()
+                _wire = json.dumps([sys.argv[1], 280, None, json.loads(_fast_payload)]).encode()
+                if len(_wire) < daemon.MAX_REQUEST:
+                    _answer = daemon.request(_client, _wire)
+                    if "error" in _answer:
+                        raise ValueError(_answer["error"])
+                    print(json.dumps(_answer["result"], ensure_ascii=False))
+                    raise SystemExit(0)
+                _client.close()
+            except (OSError, ValueError) as _error:
+                print(f"KGE: {_error}", file=sys.stderr)
+                raise SystemExit(1)
+
+from contextlib import closing, nullcontext
+import re
+import shlex
+import sqlite3
+
 from . import db, graph, packer, verifier
 
 PATCH_PATH = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
 TEST_PATH = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_|[._](?:test|spec)\.[^.]+$")
 CHECK_STATUS = "KGE_CHECK_EXIT="
-COMMANDS = ("hook-session-start", "hook-pre-prompt", "hook-post-tool", "hook-stop", "stats")
+PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
+HOOKS = ("hook-session-start", "hook-pre-prompt", "hook-post-tool", "hook-stop")
+COMMANDS = (*HOOKS, "stats", "cochange", "daemon", "import-graphify")
 NON_EXECUTION_FLAGS = frozenset({
     "--help", "--version", "--collect-only", "--collectonly", "--co", "--list", "--list-tests",
     "--listtests", "--list-test-files", "--listtestfiles", "--dry-run", "--dryrun", "--no-run",
@@ -42,50 +67,126 @@ def state_key(event):
     return "pending:" + session
 
 
-def session_start(cx, event, cap, window):
-    delta = verifier.latest_delta(cx, state_key(event).removeprefix("pending:"))
-    return additional_context("SessionStart", packer.pack(db.anchors(cx), token_cap=cap,
+def session_start(cx, event, cap, window, root=db.ROOT):
+    session = state_key(event).removeprefix("pending:")
+    scope = db.branch(root)
+    with db.write(cx):
+        cache = db.session_cache(cx, session)
+        if event.get("source") in ("compact", "clear") or cache.get("scope") != scope:
+            cache = {"scope": scope}
+        anchors = index_anchors(cx, cache, scope)
+        db.save_cache(cx, session, cache)
+    delta = verifier.latest_delta(cx, session, scope)
+    return additional_context("SessionStart", packer.pack(anchors, token_cap=cap,
                                                            context_window=window, delta=delta))
+
+
+def index_anchors(cx, cache, scope):
+    cache["anchors"] = packer.stable_anchors(db.anchors(cx, scope), cache.get("anchors", ()))
+    return [{"slug": slug, "score": score} for slug, score in cache["anchors"]]
 
 
 def pre_prompt(cx, root, event, cap, window, start):
     from . import compiler
 
     key = state_key(event)
+    session = key.removeprefix("pending:")
+    prompt = event.get("prompt", "") or ""
+    scope = db.branch(root)
     with db.write(cx):
         previous = db.get_meta(cx, key, {})
         turn_id = event.get("turn_id")
-        if turn_id and previous.get("turn_id") == turn_id:
-            keywords = previous["keywords"]
-            outputs = previous["outputs"]
+        replay = bool(turn_id and previous.get("turn_id") == turn_id and previous.get("scope") == scope)
+        if replay:
+            state = previous
+            keywords, outputs = state["keywords"], state["outputs"]
         else:
-            compiled = compiler.compile_prompt(cx, event.get("prompt", "") or "")
+            compiled = compiler.compile_prompt(cx, prompt, scope)
             keywords = compiled.keywords
             outputs = compiled.out_tokens
-        active = graph.activate(cx, root, keywords, deadline=start + graph.LOOKUP_SECONDS)
-        if not turn_id or previous.get("turn_id") != turn_id:
+            state = {"turn_id": turn_id, "keywords": keywords, "scope": scope,
+                     "edits": {}, "evidence": {}, "retries": 0}
+            if not keywords and not verifier.error_signature(prompt)[0]:
+                state["shadow"] = compiler.shadow_phrases(prompt)
+                if state["shadow"]:
+                    state["shadow_files"] = verifier.shadow_snapshot(cx, root, scope)
+        active = graph.activate(cx, root, keywords, deadline=start + graph.LOOKUP_SECONDS, scope=scope)
+        if not replay:
             outputs = tuple(dict.fromkeys(
-                (*outputs, *(token for slug in keywords for token in graph.inherit(cx, slug)),
+                (*outputs, *(token for slug in keywords for token in graph.inherit(cx, slug, scope)),
                  *(token for node in active for token in node.out_tokens))
             ))
-            db.set_meta(cx, key, {"turn_id": turn_id, "keywords": keywords, "outputs": outputs,
-                                 "edits": {}, "evidence": {}, "retries": 0})
-    packet = packer.pack(db.anchors(cx), keywords, outputs, active, token_cap=cap, context_window=window)
+            state["outputs"] = outputs
+        cache = db.session_cache(cx, session)
+        if cache.get("scope") != scope:
+            cache = {"scope": scope}
+        seen = cache.get("seen", {})
+        anchors = index_anchors(cx, cache, scope)
+        risk = (bool(outputs) or any(node.stale or node.kind == "dead_end" for node in active)
+                or bool(verifier.error_signature(prompt)[0]) or cache.get("failed", False))
+        emitted = {}
+        packet = packer.pack(anchors, keywords, outputs, active, token_cap=cap, context_window=window,
+                             seen={} if replay else seen, emitted=emitted, routine=not risk)
+        injected = state.get("injected", [])
+        new_hits = [slug for slug in emitted if slug not in injected]
+        cx.executemany("UPDATE nodes SET recall_hits=recall_hits+1,injected_count=injected_count+1 WHERE slug=?",
+                       ((slug,) for slug in new_hits))
+        state["injected"] = [*injected, *new_hits]
+        for slug, digest in emitted.items():
+            if digest:
+                seen.pop(slug, None)
+                seen[slug] = digest
+        cache["seen"] = dict(list(seen.items())[-128:])
+        db.save_cache(cx, session, cache)
+        if not replay:
+            patterns = verifier.file_globs(outputs)
+            if patterns:
+                state["outside"] = verifier.worktree_fingerprint(root, ignore=patterns, timeout=1)
+        db.set_meta(cx, key, state)
     return additional_context("UserPromptSubmit", packet)
 
 
-def command_checks(command):
-    if not isinstance(command, str):
-        return ()
+def safe_runner(command):
+    if not isinstance(command, str) or re.search(r"[\n\r`]|\$\(", command):
+        return [], False
     try:
-        args = shlex.split(command, posix=True)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        args = list(lexer)
     except ValueError:
+        return [], False
+    if len(args) >= 4 and args[0] == "cd" and args[2] == "&&":
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", args[1]) or args[1].startswith(("/", "-")) or ".." in args[1].split("/"):
+            return [], False
+        args = args[3:]
+    if args[-3:] == ["2", ">&", "1"]:
+        args = args[:-3]
+    piped = "|" in args
+    if piped:
+        bar = args.index("|")
+        tail = args[bar + 1:]
+        if not tail or tail[0] not in ("tail", "head") or not re.fullmatch(
+            r"(?:-n \+?\d{1,6}|-\d{1,6})?", " ".join(tail[1:])
+        ):
+            return [], False
+        args = args[:bar]
+        if args[-3:] == ["2", ">&", "1"]:
+            args = args[:-3]
+    if any(re.fullmatch(r"[;&|<>()]+", arg) for arg in args):
+        return [], False
+    return args, piped
+
+
+def wrapped_runner(args):
+    return (len(args) >= 5 and PYTHON.fullmatch(Path(args[0]).name)
+            and Path(args[1]).parts[-3:] == (".kge", "kge", "cli.py") and args[2:4] == ["check", "--"])
+
+
+def runner_checks(args):
+    if not args:
         return ()
-    if not args or re.search(r"[;&|<>\n\r`]", command):
-        return ()
-    python = r"python(?:3(?:\.\d+)?)?"
-    if (len(args) >= 5 and re.fullmatch(python, Path(args[0]).name)
-        and Path(args[1]).as_posix() == ".kge/kge/cli.py" and args[2:4] == ["check", "--"]):
+    if wrapped_runner(args):
         args = args[4:]
     if any(arg in ("-h", "-V") or arg.split("=", 1)[0].lower() in NON_EXECUTION_FLAGS for arg in args[1:]):
         return ()
@@ -94,7 +195,7 @@ def command_checks(command):
     ):
         return ("tests",)
     if args[0] in ("pytest", "vitest") or (
-        re.fullmatch(python, Path(args[0]).name) and len(args) >= 3
+        PYTHON.fullmatch(Path(args[0]).name) and len(args) >= 3
         and args[1] == "-m" and args[2] in ("unittest", "pytest")
     ) or args[:2] in (["go", "test"], ["cargo", "test"]) or args[:3] == ["uv", "run", "pytest"]:
         return ("tests",)
@@ -105,6 +206,11 @@ def command_checks(command):
     return ()
 
 
+def command_checks(command):
+    args, _ = safe_runner(command)
+    return runner_checks(args)
+
+
 def empty_test_run(output):
     if ZERO_TEST_OUTPUT.search(output):
         return True
@@ -113,6 +219,28 @@ def empty_test_run(output):
         return True
     cargo_counts = CARGO_TEST_COUNTS.findall(output)
     return bool(cargo_counts and all(count == ("0", "0") for count in cargo_counts))
+
+
+def tool_output(response):
+    if isinstance(response, str):
+        return response
+    if not isinstance(response, dict):
+        return ""
+    return "\n".join(
+        value for field in ("output", "stdout", "stderr") if isinstance(value := response.get(field), str)
+    )
+
+
+def reported_status(output, wrapped):
+    # The pipeline exit code belongs to head/tail, so require the runner's own receipt or summary.
+    marker = re.search(rf"(?m)^{CHECK_STATUS}(-?\d+)[ \t]*$", output) if wrapped else None
+    if marker:
+        return "passed" if marker[1] == "0" else "failed"
+    if re.search(r"(?im)^FAILED\b|\b[1-9]\d* failed\b|^FAIL\s", output):
+        return "failed"
+    if re.search(r"(?im)^Ran [1-9]\d* tests?\b[^\n]*\n+OK\b|\b[1-9]\d* passed\b|^ok[ \t]+\S+\t", output):
+        return "passed"
+    return None
 
 
 def tool_observation(root, event):
@@ -126,6 +254,9 @@ def tool_observation(root, event):
         command = ""
     status = None
     edits = {}
+    shell_tools = ("Bash", "exec_command", "shell_command", "Shell")
+    args, piped = safe_runner(command) if tool in shell_tools else ([], False)
+    wrapped = wrapped_runner(args)
     if isinstance(response, dict):
         exit_code = response.get("exit_code")
         if type(exit_code) is int:
@@ -138,7 +269,7 @@ def tool_observation(root, event):
             status = "passed" if match[1] == "0" else "failed"
         elif tool == "apply_patch" and response.startswith("Success."):
             status = "passed"
-        elif re.search(r"(?:^|\s)\.?/?\.kge/kge/cli\.py\s+check\s+--\s", command):
+        elif wrapped:
             if match := re.search(rf"(?m)^{CHECK_STATUS}(-?\d+)\s*\Z", response[-128:]):
                 status = "passed" if match[1] == "0" else "failed"
 
@@ -167,19 +298,36 @@ def tool_observation(root, event):
             relative[db.path_ref(path)] = operation
         except (OSError, RuntimeError, ValueError):
             continue
-    shell_tools = ("Bash", "exec_command", "shell_command", "Shell")
-    checks = {kind: status for kind in command_checks(command)} if status and tool in shell_tools else {}
-    if checks.get("tests") == "passed":
-        output = response if isinstance(response, str) else "\n".join(
-            value for field in ("output", "stdout", "stderr") if isinstance(value := response.get(field), str)
-        )
-        if empty_test_run(output):
-            checks.pop("tests")
+    kinds = runner_checks(args)
+    checks = {}
+    if kinds:
+        output = tool_output(response)
+        if (piped and status != "failed") or status is None:
+            status = reported_status(output, wrapped)
+        if status and not (status == "passed" and "tests" in kinds and empty_test_run(output)):
+            checks = dict.fromkeys(kinds, status)
     return relative, checks
 
 
 def same_turn(state, event):
     return bool(state) and (not event.get("turn_id") or state["turn_id"] == event["turn_id"])
+
+
+def observed_pin(event):
+    name = event.get("tool_name", "")
+    tool = event.get("tool_input")
+    response = event.get("tool_response")
+    if (name != "kge_pin" and not name.endswith("__kge__kge_pin")) or event.get("tool_target_is_remote"):
+        return ""
+    if not isinstance(tool, dict) or not isinstance(response, dict):
+        return ""
+    result = response.get("structuredContent", response)
+    if not isinstance(result, dict) or not result.get("stored") or response.get("isError"):
+        return ""
+    try:
+        return db.slug_id(result.get("slug") or tool.get("slug"))
+    except ValueError:
+        return ""
 
 
 def post_tool(cx, root, event, edits, checks):
@@ -196,6 +344,9 @@ def post_tool(cx, root, event, edits, checks):
                 return {}
             state["observed_tools"] = [*seen[-127:], call_id]
         fingerprints = state.setdefault("check_fingerprints", {})
+        pin = observed_pin(event)
+        if pin:
+            state["pins"] = list(dict.fromkeys([*state.get("pins", ()), pin]))[-8:]
         if edits:
             state["edits"] = dict(list({**state["edits"], **edits}.items())[:64])
             state["evidence"].pop("tests", None)
@@ -213,6 +364,14 @@ def post_tool(cx, root, event, edits, checks):
             if status == "passed":
                 fingerprints[kind] = snapshot
             state["evidence"][kind] = status
+            if status == "failed":
+                response = event.get("tool_response")
+                exit_code = response.get("exit_code") if isinstance(response, dict) else None
+                slug, repeated = verifier.remember_failure(cx, root, state, tool_output(response), kind, exit_code)
+                if slug:
+                    state["failures"] = list(dict.fromkeys([*state.get("failures", ()), slug]))[-8:]
+                if repeated:
+                    state["repeat_failure"] = True
         db.set_meta(cx, key, state)
     return {}
 
@@ -225,6 +384,8 @@ def stop(cx, root, event):
     snapshot = None
     if any(pending["evidence"].get(kind) == "passed" for kind in ("tests", "typecheck")):
         snapshot = verifier.worktree_fingerprint(root)
+    patterns = verifier.file_globs(pending["outputs"])
+    outside = verifier.worktree_fingerprint(root, ignore=patterns, timeout=1) if patterns else None
     with db.write(cx):
         state = db.get_meta(cx, key)
         if not same_turn(state, event):
@@ -236,8 +397,14 @@ def stop(cx, root, event):
             ):
                 state["evidence"].pop(kind)
                 fingerprints.pop(kind, None)
-        errors = verifier.verify(state["outputs"], event.get("last_assistant_message") or "",
-                                 state["evidence"])
+        evidence = state["evidence"]
+        contract_evidence = dict(evidence, changed_files=state["edits"])
+        if patterns:
+            contract_evidence["outside_files_changed"] = outside is None or outside != state.get("outside")
+        errors = verifier.verify(state["outputs"], event.get("last_assistant_message") or "", contract_evidence)
+        if state.get("repeat_failure") and "failed" in evidence.values() and not state.get("warned"):
+            errors.append("Repeated failure detected. Change approach before retrying.")
+            state["warned"] = True
         if errors and state["retries"] < verifier.MAX_RETRIES:
             state["retries"] += 1
             db.set_meta(cx, key, state)
@@ -277,40 +444,98 @@ def main():
         # Codex's Bash hook can receive raw output without the process exit code.
         print(f"\n{CHECK_STATUS}{result}", flush=True)
         return result if result >= 0 else 128 - result
-    if len(sys.argv) == 2 and sys.argv[1] in COMMANDS:
+    if len(sys.argv) == 2 and sys.argv[1] in (*HOOKS, "stats", "cochange"):
         return run(sys.argv[1], db.ROOT, packer.DEFAULT_CAP, None, start)
+    if sys.argv[1:] == ["daemon"]:
+        return daemon_main(db.ROOT, 600)
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=COMMANDS)
+    parser.add_argument("source", nargs="?", type=Path)
     parser.add_argument("--root", type=Path, default=db.ROOT)
     parser.add_argument("--token-cap", type=int, default=packer.DEFAULT_CAP)
     parser.add_argument("--context-window", type=int)
+    parser.add_argument("--idle-seconds", type=float, default=600)
     args = parser.parse_args()
-    return run(args.command, args.root.resolve(), args.token_cap, args.context_window, start)
+    root = args.root.resolve()
+    if args.command == "daemon":
+        return daemon_main(root, args.idle_seconds)
+    if args.command == "import-graphify":
+        if args.source is None:
+            parser.error("import-graphify requires the source JSON path")
+        from . import import_hints
+
+        try:
+            with closing(db.connect(root)) as cx:
+                result = import_hints.import_graphify(cx, args.source, root)
+                db.maintain(cx, root)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            print(f"KGE: {error}", file=sys.stderr)
+            return 1
+        print(json.dumps(result))
+        return 0
+    if args.source is not None:
+        parser.error("Only import-graphify accepts a source path")
+    return run(args.command, root, args.token_cap, args.context_window, start)
+
+
+def daemon_main(root, idle):
+    import signal
+    from . import daemon
+
+    def shutdown(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, shutdown)
+    try:
+        with closing(db.connect(root)) as cx:
+            daemon.serve(root, idle, HOOKS,
+                         lambda command, cap, window, start, event: execute(command, root, cap, window, start,
+                                                                            event, connection=cx))
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, sqlite3.Error) as error:
+        print(f"KGE: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def execute(command, root, cap, window, start, event, *, connection=None):
+    if not isinstance(event, dict):
+        raise ValueError("Expected a JSON object")
+    if command == "hook-post-tool":
+        edits, checks = tool_observation(root, event)
+        if not edits and not checks and not observed_pin(event):
+            return {}
+    with (nullcontext(connection) if connection is not None else closing(db.connect(root))) as cx:
+        if command == "hook-session-start":
+            result = session_start(cx, event, cap, window, root)
+        elif command == "hook-pre-prompt":
+            result = pre_prompt(cx, root, event, cap, window, start)
+        elif command == "hook-post-tool":
+            result = post_tool(cx, root, event, edits, checks)
+        elif command == "hook-stop":
+            result = stop(cx, root, event)
+        elif command == "cochange":
+            import subprocess
+            from . import cochange
+
+            try:
+                result = cochange.sync(cx, root)
+            except subprocess.SubprocessError as error:
+                raise ValueError("Could not read bounded Git history for co-change sync") from error
+        else:
+            return stats(cx, root)
+        db.maintain(cx, root)
+        return result
 
 
 def run(command, root, cap, window, start):
     try:
-        event = {} if command == "stats" else json.load(sys.stdin)
-        if not isinstance(event, dict):
-            raise ValueError("Expected a JSON object")
-        if command == "hook-post-tool":
-            edits, checks = tool_observation(root, event)
-            if not edits and not checks:
-                print("{}")
-                return 0
-        with closing(db.connect(root)) as cx:
-            if command == "hook-session-start":
-                result = session_start(cx, event, cap, window)
-            elif command == "hook-pre-prompt":
-                result = pre_prompt(cx, root, event, cap, window, start)
-            elif command == "hook-post-tool":
-                result = post_tool(cx, root, event, edits, checks)
-            elif command == "hook-stop":
-                result = stop(cx, root, event)
-            else:
-                result = stats(cx, root)
+        event = ({} if command in ("stats", "cochange") else json.loads(_fast_payload)
+                 if _fast_payload is not None else json.load(sys.stdin))
+        result = execute(command, root, cap, window, start, event)
     except (OSError, ValueError, sqlite3.Error) as error:
         print(f"KGE: {error}", file=sys.stderr)
         return 1

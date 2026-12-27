@@ -7,13 +7,19 @@ from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 import time
+import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 ANCHOR_LIMIT = 40
 MAX_ALIAS_CHARS = 120
+KINDS = ("invariant", "decision", "dead_end", "file_log")
+INVARIANT_FLOOR = 0.60
+SESSION_LIMIT = 50
+SHADOW_LIMIT = 500
+_maintenance = {}
 RELATIONS = ("causes", "fixes", "depends_on", "breaks", "part_of")
 SLUG = r"[a-z0-9][a-z0-9_-]*(?::[a-z0-9][a-z0-9_-]*)*"
-DIRECTIVE = r"@[a-z][a-z0-9_]*"
+DIRECTIVE = r"(?:@max_diff_lines:[0-9]{1,6}|@only_files:[A-Za-z0-9_./*?\[\]-]{1,120}|@[a-z][a-z0-9_]*)"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes (
     slug TEXT PRIMARY KEY, parent TEXT REFERENCES nodes(slug) ON DELETE SET NULL,
@@ -55,6 +61,62 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 """
 
+MIGRATION_2 = """
+ALTER TABLE nodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'decision';
+ALTER TABLE nodes ADD COLUMN recall_hits INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN line_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN window_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN err_sig TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN injected_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN helped_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN scope TEXT NOT NULL DEFAULT '*';
+ALTER TABLE nodes ADD COLUMN archive BLOB;
+ALTER TABLE sessions ADD COLUMN scope TEXT NOT NULL DEFAULT '*';
+UPDATE nodes SET kind='file_log' WHERE slug LIKE 'file:%' AND substr(ok_note,1,7)='Edited ';
+CREATE INDEX nodes_error ON nodes(err_sig, scope) WHERE err_sig <> '';
+CREATE TABLE session_cache (
+    session_id TEXT PRIMARY KEY, state TEXT NOT NULL, touched REAL NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE shadow_aliases (
+    phrase TEXT NOT NULL, slug TEXT NOT NULL REFERENCES nodes(slug) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL, observed REAL NOT NULL, PRIMARY KEY(phrase,slug)
+) WITHOUT ROWID;
+CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+CREATE TABLE cochanges (
+    scope TEXT NOT NULL, src INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    dst INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    weight REAL NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(scope,src,dst)
+) WITHOUT ROWID;
+CREATE INDEX cochanges_dst ON cochanges(scope,dst);
+"""
+
+
+def run_sql(cx, script):
+    statement = ""
+    for line in script.splitlines():
+        statement += line + "\n"
+        if sqlite3.complete_statement(statement):
+            cx.execute(statement)
+            statement = ""
+
+
+def migrate(cx):
+    version = cx.execute("PRAGMA user_version").fetchone()[0]
+    if version == 2:
+        return
+    with write(cx):
+        version = cx.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            cx.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            run_sql(cx, SCHEMA)
+            version = 1
+        if version == 1:
+            run_sql(cx, MIGRATION_2)
+            cx.execute("PRAGMA user_version=2")
+        elif version != 2:
+            raise sqlite3.DatabaseError(f"Unsupported KGE database schema version {version}")
+
 
 def connect(root=ROOT):
     path = Path(root) / ".kge" / "memory.sqlite"
@@ -64,6 +126,10 @@ def connect(root=ROOT):
     try:
         cx.execute("PRAGMA foreign_keys=ON")
         cx.execute("PRAGMA busy_timeout=5000")
+        cx.execute("PRAGMA synchronous=NORMAL")
+        cx.execute("PRAGMA cache_size=-384")
+        if not path.stat().st_size:
+            cx.execute("PRAGMA page_size=2048")
         deadline = time.monotonic() + 5
         while True:
             try:
@@ -78,11 +144,14 @@ def connect(root=ROOT):
                 if "locked" not in str(error).lower() or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.005)
-        version = cx.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:
-            cx.executescript(f"BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version=1;\nCOMMIT;")
-        elif version != 1:
-            raise sqlite3.DatabaseError(f"Unsupported KGE database schema version {version}")
+        migrate(cx)
+        if not cx.execute("PRAGMA auto_vacuum").fetchone()[0]:
+            try:
+                cx.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                cx.execute("VACUUM")
+            except sqlite3.OperationalError as error:
+                if "locked" not in str(error).lower():
+                    raise
         return cx
     except sqlite3.Error:
         cx.close()
@@ -125,7 +194,11 @@ def directives(value):
     if isinstance(value, str):
         value = value.split()
     if not isinstance(value, (tuple, list)) or any(
-        not isinstance(token, str) or len(token) > 40 or not re.fullmatch(DIRECTIVE, token)
+        not isinstance(token, str) or not re.fullmatch(DIRECTIVE, token)
+        or len(token) > (132 if token.startswith("@only_files:") else 40)
+        or (token.startswith("@only_files:") and (
+            token[12:].startswith("/") or ".." in token[12:].split("/")
+        ))
         for token in value
     ):
         raise ValueError("Expected space-separated @out directives")
@@ -168,30 +241,50 @@ def unit_number(value):
     return float(value)
 
 
-def anchors(cx):
+def branch(root):
+    git = Path(root) / ".git"
+    try:
+        if git.is_file():
+            pointer = git.read_text(encoding="utf-8").strip().removeprefix("gitdir: ")
+            git = git.parent / pointer
+        head = (git / "HEAD").read_text(encoding="utf-8").strip()
+        prefix = "ref: refs/heads/"
+        return head[len(prefix):] if head.startswith(prefix) else ""
+    except (OSError, UnicodeError):
+        return ""
+
+
+def anchors(cx, scope=""):
     return cx.execute(
-        "SELECT slug, score FROM nodes WHERE tier=1 ORDER BY score DESC, last_hit_turn DESC, slug LIMIT ?",
-        (ANCHOR_LIMIT,),
+        """SELECT slug,score FROM nodes WHERE tier=1 AND scope IN ('*',?)
+           ORDER BY CASE WHEN scope='*' THEN 0 ELSE 1 END, slug LIMIT ?""",
+        (scope, ANCHOR_LIMIT),
     ).fetchall()
 
 
 def rebalance(cx):
     cx.execute("""
         WITH ranked AS (
-            SELECT slug FROM nodes WHERE score >= 0.80
-            ORDER BY score DESC, last_hit_turn DESC, slug LIMIT ?
+            SELECT slug, row_number() OVER (
+                PARTITION BY scope ORDER BY score + CASE tier WHEN 1 THEN 0.025 ELSE 0 END DESC, slug
+            ) AS position FROM nodes WHERE score >= 0.80 OR (tier=1 AND score >= 0.77)
         )
-        UPDATE nodes SET tier=CASE WHEN slug IN (SELECT slug FROM ranked) THEN 1 ELSE 2 END
+        UPDATE nodes SET tier=CASE WHEN slug IN (SELECT slug FROM ranked WHERE position<=?) THEN 1 ELSE 2 END
         WHERE tier=1 OR score >= 0.80
     """, (ANCHOR_LIMIT,))
 
 
 def upsert_node(cx, slug, *, parent=None, where_ref="", git_hash="", ok_note="",
-                fail_note="", out_tokens=(), score=0.8):
+                fail_note="", out_tokens=(), score=0.8, kind="decision", scope="*",
+                line_hash="", window_hash="", err_sig=""):
     slug = slug_id(slug)
+    if kind not in KINDS:
+        raise ValueError("Invalid memory kind")
+    if not isinstance(scope, str) or not re.fullmatch(r"\*|[^\s\x00-\x1f*]{1,128}", scope):
+        raise ValueError("Expected a branch scope or *")
     parent = slug_id(parent) if parent else None
     if parent:
-        exists = cx.execute("SELECT 1 FROM nodes WHERE slug=?", (parent,)).fetchone()
+        exists = cx.execute("SELECT 1 FROM nodes WHERE slug=? AND scope IN ('*',?)", (parent, scope)).fetchone()
         if not exists:
             raise ValueError("Parent keyword was not found")
         cycle = cx.execute("""
@@ -204,17 +297,23 @@ def upsert_node(cx, slug, *, parent=None, where_ref="", git_hash="", ok_note="",
         if cycle:
             raise ValueError("Parent would create a cycle")
     score = unit_number(score)
+    if kind == "invariant":
+        score = max(score, INVARIANT_FLOOR)
     if score < 0.4:
         return False
     cx.execute("""
-        INSERT INTO nodes VALUES (?,?,2,?,?,?,?,?,?,?,?)
+        INSERT INTO nodes(slug,parent,tier,score,where_ref,git_hash,ok_note,fail_note,out_tokens,last_hit_turn,
+                          updated_at,kind,scope,line_hash,window_hash,err_sig)
+        VALUES (?,?,2,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(slug) DO UPDATE SET parent=excluded.parent, score=excluded.score,
             where_ref=excluded.where_ref, git_hash=excluded.git_hash, ok_note=excluded.ok_note,
             fail_note=excluded.fail_note, out_tokens=excluded.out_tokens,
-            last_hit_turn=excluded.last_hit_turn, updated_at=excluded.updated_at
+            last_hit_turn=excluded.last_hit_turn, updated_at=excluded.updated_at,
+            kind=excluded.kind, scope=excluded.scope, line_hash=excluded.line_hash,
+            window_hash=excluded.window_hash, err_sig=excluded.err_sig, archive=NULL
     """, (slug, parent, score, path_ref(where_ref) if where_ref else "", git_hash,
           clean_text(ok_note, 240), clean_text(fail_note, 180), " ".join(directives(out_tokens)),
-          get_meta(cx, "turn", 0), time.time()))
+          get_meta(cx, "turn", 0), time.time(), kind, scope, line_hash, window_hash, err_sig))
     return True
 
 
@@ -257,3 +356,73 @@ def learn_alias(cx, phrase, kind, target):
         ON CONFLICT(phrase) DO UPDATE SET kind=excluded.kind, target=excluded.target
     """, (phrase, kind, target))
     return phrase
+
+
+def notes(row):
+    if row["archive"]:
+        return tuple(zlib.decompress(row["archive"]).decode().split("\0", 1))
+    return row["ok_note"], row["fail_note"]
+
+
+def archive_notes(cx, turn):
+    rows = cx.execute("""
+        SELECT slug,ok_note,fail_note FROM nodes
+        WHERE tier=2 AND archive IS NULL AND last_hit_turn<=? AND length(ok_note)+length(fail_note)>=96
+        LIMIT 32
+    """, (turn - 4,))
+    for row in rows.fetchall():
+        data = (row["ok_note"] + "\0" + row["fail_note"]).encode()
+        archive = zlib.compress(data)
+        if len(archive) + 8 < len(data):
+            cx.execute("UPDATE nodes SET archive=?,ok_note='',fail_note='' WHERE slug=?", (archive, row["slug"]))
+
+
+def session_cache(cx, session):
+    row = cx.execute("SELECT state FROM session_cache WHERE session_id=?", (session,)).fetchone()
+    return json.loads(row["state"]) if row else {}
+
+
+def save_cache(cx, session, state):
+    cx.execute("INSERT OR REPLACE INTO session_cache VALUES (?,?,?)",
+               (session, json.dumps(state, separators=(",", ":")), time.time()))
+    excess = cx.execute("SELECT session_id FROM session_cache ORDER BY touched DESC,session_id LIMIT -1 OFFSET ?",
+                        (SESSION_LIMIT,)).fetchall()
+    if excess:
+        cx.executemany("DELETE FROM session_cache WHERE session_id=?", excess)
+        cx.executemany("DELETE FROM meta WHERE key=?", (("pending:" + row[0],) for row in excess))
+
+
+def observe_shadows(cx, slug, phrases, turn_id):
+    for phrase in phrases:
+        if cx.execute("SELECT 1 FROM aliases WHERE phrase=?", (phrase,)).fetchone():
+            continue
+        row = cx.execute("SELECT turn_id FROM shadow_aliases WHERE phrase=? AND slug=?", (phrase, slug)).fetchone()
+        if row and row[0] != turn_id:
+            learn_alias(cx, phrase, "kw", slug)
+            cx.execute("DELETE FROM shadow_aliases WHERE phrase=?", (phrase,))
+        elif not row:
+            cx.execute("INSERT INTO shadow_aliases VALUES (?,?,?,?)", (phrase, slug, turn_id, time.time()))
+    cx.execute("DELETE FROM shadow_aliases WHERE (phrase,slug) IN "
+               "(SELECT phrase,slug FROM shadow_aliases ORDER BY observed DESC,phrase,slug LIMIT -1 OFFSET ?)",
+               (SHADOW_LIMIT,))
+
+
+def maintain(cx, root):
+    wal = Path(root) / ".kge" / "memory.sqlite-wal"
+    now = time.monotonic()
+    if now - _maintenance.get(wal, 0) < 2:
+        return
+    try:
+        large = wal.stat().st_size > 128 * 1024
+    except FileNotFoundError:
+        return
+    if large:
+        _maintenance[wal] = now
+        if len(_maintenance) > 32:
+            _maintenance.pop(next(iter(_maintenance)))
+        try:
+            cx.execute("PRAGMA incremental_vacuum(8)")
+            cx.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.OperationalError as error:
+            if "locked" not in str(error).lower():
+                raise
