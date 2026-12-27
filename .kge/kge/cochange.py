@@ -100,10 +100,10 @@ def sync(cx, root):
                 cx.execute("INSERT OR REPLACE INTO cochanges VALUES (?,?,?,?,?)", (*pair, weight, tick))
         db.set_meta(cx, key, {"head": head, "tick": tick})
         cx.execute("""
-            DELETE FROM cochanges WHERE (scope,src,dst) IN (
-                SELECT scope,src,dst FROM cochanges ORDER BY seen DESC,weight DESC,scope,src,dst LIMIT -1 OFFSET ?
+            DELETE FROM cochanges WHERE scope=? AND (src,dst) IN (
+                SELECT src,dst FROM cochanges WHERE scope=? ORDER BY seen DESC,weight DESC,src,dst LIMIT -1 OFFSET ?
             )
-        """, (EDGE_LIMIT,))
+        """, (scope, scope, EDGE_LIMIT))
         cx.execute("DELETE FROM files WHERE id NOT IN (SELECT src FROM cochanges UNION SELECT dst FROM cochanges)")
     return {"commits": len(history), "head": head}
 

@@ -92,6 +92,39 @@ CREATE INDEX cochanges_dst ON cochanges(scope,dst);
 """
 
 
+MIGRATION_3 = """
+DROP TRIGGER IF EXISTS aliases_insert;
+DROP TRIGGER IF EXISTS aliases_delete;
+DROP TRIGGER IF EXISTS aliases_cleanup;
+DROP TABLE IF EXISTS aliases_fts;
+CREATE TABLE aliases_v3 (
+    phrase TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('kw','out')),
+    target TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 1,
+    scope TEXT NOT NULL DEFAULT '*',
+    PRIMARY KEY (phrase, scope)
+);
+INSERT INTO aliases_v3(phrase,kind,target,hits,scope)
+SELECT a.phrase, a.kind, a.target, a.hits,
+       CASE WHEN a.kind='kw' THEN COALESCE((SELECT n.scope FROM nodes n WHERE n.slug=substr(a.target,2)), '*')
+            ELSE '*' END
+FROM aliases a;
+DROP TABLE aliases;
+ALTER TABLE aliases_v3 RENAME TO aliases;
+CREATE VIRTUAL TABLE aliases_fts USING
+    fts5(phrase, content='aliases', tokenize='trigram');
+INSERT INTO aliases_fts(aliases_fts) VALUES ('rebuild');
+CREATE TRIGGER aliases_insert AFTER INSERT ON aliases BEGIN
+    INSERT INTO aliases_fts(rowid, phrase) VALUES (new.rowid, new.phrase);
+END;
+CREATE TRIGGER aliases_delete AFTER DELETE ON aliases BEGIN
+    INSERT INTO aliases_fts(aliases_fts, rowid, phrase) VALUES ('delete', old.rowid, old.phrase);
+END;
+CREATE TRIGGER aliases_cleanup AFTER DELETE ON nodes BEGIN
+    DELETE FROM aliases WHERE kind = 'kw' AND target = '#' || old.slug;
+END;
+"""
+
+
 def run_sql(cx, script):
     statement = ""
     for line in script.splitlines():
@@ -103,7 +136,7 @@ def run_sql(cx, script):
 
 def migrate(cx):
     version = cx.execute("PRAGMA user_version").fetchone()[0]
-    if version == 2:
+    if version == 3:
         return
     with write(cx):
         version = cx.execute("PRAGMA user_version").fetchone()[0]
@@ -113,8 +146,11 @@ def migrate(cx):
             version = 1
         if version == 1:
             run_sql(cx, MIGRATION_2)
-            cx.execute("PRAGMA user_version=2")
-        elif version != 2:
+            version = 2
+        if version == 2:
+            run_sql(cx, MIGRATION_3)
+            cx.execute("PRAGMA user_version=3")
+        elif version != 3:
             raise sqlite3.DatabaseError(f"Unsupported KGE database schema version {version}")
 
 
@@ -254,10 +290,21 @@ def branch(root):
         return ""
 
 
+def check_scope(scope):
+    if not isinstance(scope, str) or not re.fullmatch(r"\*|[^\s\x00-\x1f*]{1,128}", scope):
+        raise ValueError("Expected a branch scope or *")
+    return scope
+
+
 def anchors(cx, scope=""):
     return cx.execute(
-        """SELECT slug,score FROM nodes WHERE tier=1 AND scope IN ('*',?)
-           ORDER BY CASE WHEN scope='*' THEN 0 ELSE 1 END, slug LIMIT ?""",
+        """WITH chosen AS (
+               SELECT slug,score,scope FROM nodes WHERE tier=1 AND scope IN ('*',?)
+               ORDER BY score DESC, last_hit_turn DESC, CASE WHEN scope='*' THEN 1 ELSE 0 END, slug
+               LIMIT ?
+           )
+           SELECT slug,score FROM chosen
+           ORDER BY CASE WHEN scope='*' THEN 0 ELSE 1 END, slug""",
         (scope, ANCHOR_LIMIT),
     ).fetchall()
 
@@ -280,8 +327,7 @@ def upsert_node(cx, slug, *, parent=None, where_ref="", git_hash="", ok_note="",
     slug = slug_id(slug)
     if kind not in KINDS:
         raise ValueError("Invalid memory kind")
-    if not isinstance(scope, str) or not re.fullmatch(r"\*|[^\s\x00-\x1f*]{1,128}", scope):
-        raise ValueError("Expected a branch scope or *")
+    scope = check_scope(scope)
     parent = slug_id(parent) if parent else None
     if parent:
         exists = cx.execute("SELECT 1 FROM nodes WHERE slug=? AND scope IN ('*',?)", (parent, scope)).fetchone()
@@ -335,13 +381,20 @@ def normalize_phrase(value):
     return " ".join(re.findall(r"\w+", value.casefold()))
 
 
-def learn_alias(cx, phrase, kind, target):
+def learn_alias(cx, phrase, kind, target, scope=None):
     phrase = normalize_phrase(phrase)
     if not phrase or len(phrase) > MAX_ALIAS_CHARS:
         raise ValueError(f"Alias phrase must contain 1–{MAX_ALIAS_CHARS} characters")
+    if scope is not None:
+        scope = check_scope(scope or "*")
     if kind == "kw":
         slug = slug_id(target)
-        if not cx.execute("SELECT 1 FROM nodes WHERE slug=?", (slug,)).fetchone():
+        if scope is None:
+            row = cx.execute("SELECT scope FROM nodes WHERE slug=?", (slug,)).fetchone()
+            if not row:
+                raise ValueError("Alias target keyword was not found")
+            scope = row["scope"]
+        elif not cx.execute("SELECT 1 FROM nodes WHERE slug=? AND scope IN ('*',?)", (slug, scope)).fetchone():
             raise ValueError("Alias target keyword was not found")
         target = "#" + slug
     elif kind == "out":
@@ -349,12 +402,13 @@ def learn_alias(cx, phrase, kind, target):
         if not tokens:
             raise ValueError("Alias needs at least one directive")
         target = " ".join(tokens)
+        scope = scope or "*"
     else:
         raise ValueError("Invalid alias kind")
     cx.execute("""
-        INSERT INTO aliases(phrase,kind,target) VALUES (?,?,?)
-        ON CONFLICT(phrase) DO UPDATE SET kind=excluded.kind, target=excluded.target
-    """, (phrase, kind, target))
+        INSERT INTO aliases(phrase,kind,target,scope) VALUES (?,?,?,?)
+        ON CONFLICT(phrase,scope) DO UPDATE SET kind=excluded.kind, target=excluded.target
+    """, (phrase, kind, target, scope))
     return phrase
 
 
@@ -393,13 +447,20 @@ def save_cache(cx, session, state):
 
 
 def observe_shadows(cx, slug, phrases, turn_id):
+    node = cx.execute("SELECT scope FROM nodes WHERE slug=?", (slug,)).fetchone()
+    if not node:
+        return
+    scope = node["scope"]
     for phrase in phrases:
-        if cx.execute("SELECT 1 FROM aliases WHERE phrase=?", (phrase,)).fetchone():
+        if cx.execute("SELECT 1 FROM aliases WHERE phrase=? AND scope=?", (phrase, scope)).fetchone():
             continue
         row = cx.execute("SELECT turn_id FROM shadow_aliases WHERE phrase=? AND slug=?", (phrase, slug)).fetchone()
         if row and row[0] != turn_id:
-            learn_alias(cx, phrase, "kw", slug)
-            cx.execute("DELETE FROM shadow_aliases WHERE phrase=?", (phrase,))
+            learn_alias(cx, phrase, "kw", slug, scope=scope)
+            cx.execute(
+                "DELETE FROM shadow_aliases WHERE phrase=? AND slug IN (SELECT slug FROM nodes WHERE scope=?)",
+                (phrase, scope),
+            )
         elif not row:
             cx.execute("INSERT INTO shadow_aliases VALUES (?,?,?,?)", (phrase, slug, turn_id, time.time()))
     cx.execute("DELETE FROM shadow_aliases WHERE (phrase,slug) IN "

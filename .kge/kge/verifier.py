@@ -1,7 +1,6 @@
 """Output checks and transactional turn checkpoints."""
 
 import hashlib
-from fnmatch import fnmatchcase
 import math
 import os
 import re
@@ -20,6 +19,78 @@ DIFF_METADATA = (
     "similarity index ", "dissimilarity index ", "rename from ", "rename to ",
     "copy from ", "copy to ",
 )
+GIT_ESCAPES = {
+    "a": 0x07, "b": 0x08, "f": 0x0C, "n": 0x0A, "r": 0x0D, "t": 0x09, "v": 0x0B,
+    "\\": ord("\\"), '"': ord('"'),
+}
+
+
+def _segment_regex(segment):
+    out = []
+    index = 0
+    while index < len(segment):
+        char = segment[index]
+        if char == "*":
+            out.append("[^/]*")
+            index += 1
+        elif char == "?":
+            out.append("[^/]")
+            index += 1
+        elif char == "[":
+            end = index + 1
+            if end < len(segment) and segment[end] in ("!", "^"):
+                end += 1
+            if end < len(segment) and segment[end] == "]":
+                end += 1
+            while end < len(segment) and segment[end] != "]":
+                end += 1
+            if end >= len(segment):
+                out.append(r"\[")
+                index += 1
+                continue
+            body = segment[index + 1:end]
+            negated = body.startswith(("!", "^"))
+            if negated:
+                body = body[1:]
+            body = body.replace("\\", r"\\").replace("/", "")
+            if negated:
+                out.append(f"[^/{body}]")
+            elif body:
+                out.append(f"[{body}]")
+            else:
+                return None
+            index = end + 1
+        else:
+            out.append(re.escape(char))
+            index += 1
+    return "".join(out)
+
+
+def match_glob(path, pattern):
+    if not pattern:
+        return False
+    segments = []
+    for seg in pattern.split("/"):
+        if seg == "**" and segments and segments[-1] == "**":
+            continue
+        segments.append(seg)
+    parts = ["^"]
+    for idx, seg in enumerate(segments):
+        last = idx == len(segments) - 1
+        if seg == "**":
+            parts.append(".+" if last else "(?:.*/)?")
+        else:
+            regex = _segment_regex(seg)
+            if regex is None:
+                return False
+            parts.append(regex)
+            if not last:
+                parts.append("/")
+    parts.append("$")
+    try:
+        return re.match("".join(parts), path) is not None
+    except re.error:
+        return False
 
 
 def worktree_fingerprint(root, *, ignore=(), timeout=WORKTREE_TIMEOUT):
@@ -39,7 +110,7 @@ def worktree_fingerprint(root, *, ignore=(), timeout=WORKTREE_TIMEOUT):
             if time.monotonic() >= deadline:
                 return None
             filename = os.fsdecode(name)
-            if any(fnmatchcase(filename, pattern) for pattern in ignore):
+            if any(match_glob(filename, pattern) for pattern in ignore):
                 continue
             path = root / filename
             digest.update(name + b"\0")
@@ -76,6 +147,67 @@ def worktree_fingerprint(root, *, ignore=(), timeout=WORKTREE_TIMEOUT):
         return None
 
 
+def _read_git_token(text, start):
+    while start < len(text) and text[start] == " ":
+        start += 1
+    if start >= len(text):
+        return None, start
+    if text[start] != '"':
+        end = text.find(" ", start)
+        return (text[start:] if end == -1 else text[start:end]), (len(text) if end == -1 else end)
+    raw = bytearray()
+    index = start + 1
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            try:
+                return raw.decode("utf-8"), index + 1
+            except UnicodeDecodeError:
+                return text[start:index + 1], index + 1
+        if char == "\\":
+            index += 1
+            if index >= len(text):
+                return text[start:], len(text)
+            nxt = text[index]
+            if nxt in "01234567" and index + 2 < len(text) and all(c in "01234567" for c in text[index:index + 3]):
+                value = int(text[index:index + 3], 8)
+                if value > 255:
+                    return text[start:], len(text)
+                raw.append(value)
+                index += 3
+            elif nxt in GIT_ESCAPES:
+                raw.append(GIT_ESCAPES[nxt])
+                index += 1
+            else:
+                return text[start:], len(text)
+        else:
+            raw.extend(char.encode("utf-8"))
+            index += 1
+    return text[start:], len(text)
+
+
+def _strip_diff_prefix(path, prefix):
+    return path[len(prefix):] if path.startswith(prefix) else path
+
+
+def parse_git_diff_header(line):
+    body = line[len("diff --git "):]
+    if body.startswith("a/") and " b/" in body:
+        split_at = body.find(" b/")
+        while split_at != -1:
+            left, right = body[2:split_at], body[split_at + 3:]
+            if left == right:
+                return (left, right)
+            split_at = body.find(" b/", split_at + 1)
+    first, pos = _read_git_token(body, 0)
+    second, end = _read_git_token(body, pos)
+    if first is None or second is None or body[end:].strip():
+        return ('"' + body,)
+    left = first if first.startswith('"') else _strip_diff_prefix(first, "a/")
+    right = second if second.startswith('"') else _strip_diff_prefix(second, "b/")
+    return (left, right)
+
+
 def diff_details(text):
     lines = text.strip("\n").splitlines()
     found = False
@@ -87,13 +219,19 @@ def diff_details(text):
     while index < len(lines):
         line = lines[index]
         if line.startswith("diff --git "):
+            paths.update(parse_git_diff_header(line))
             in_header = True
             index += 1
             continue
         if in_header and line.startswith(DIFF_METADATA):
             for prefix in ("rename from ", "rename to ", "copy from ", "copy to "):
                 if line.startswith(prefix):
-                    paths.add(line[len(prefix):])
+                    value = line[len(prefix):]
+                    if value.startswith('"'):
+                        value, end = _read_git_token(value, 0)
+                        if value is None or line[len(prefix) + end:].strip():
+                            value = line[len(prefix):]
+                    paths.add(value)
             index += 1
             continue
         in_header = False
@@ -105,7 +243,12 @@ def diff_details(text):
         for header in lines[index:index + 2]:
             path = header[4:].split("\t", 1)[0]
             if path != "/dev/null":
-                paths.add(path.removeprefix("a/") if header.startswith("--- ") else path.removeprefix("b/"))
+                if path.startswith('"'):
+                    decoded, end = _read_git_token(path, 0)
+                    path = decoded if decoded is not None and not path[end:] else path
+                if not path.startswith('"'):
+                    path = path.removeprefix("a/") if header.startswith("--- ") else path.removeprefix("b/")
+                paths.add(path)
         index += 2
         valid_hunk = False
         while index < len(lines) and (header := HUNK.match(lines[index])):
@@ -176,7 +319,7 @@ def verify(directives, answer, evidence):
                 valid = not path.startswith('"') and db.path_ref(path) == path
             except ValueError:
                 valid = False
-            if not valid or not any(fnmatchcase(path, pattern) for pattern in allowed):
+            if not valid or not any(match_glob(path, pattern) for pattern in allowed):
                 forbidden = True
                 break
         if forbidden:
@@ -328,8 +471,28 @@ def shadow_snapshot(cx, root, scope):
 ERROR_TYPE = re.compile(r"\b((?:[A-Za-z_][\w]*)?(?:Error|Exception|Failure))(?=\s*:|\s*$)", re.MULTILINE)
 PY_FRAME = re.compile(r'File ["\']([^"\'\r\n]+)["\'], line \d+(?:, in ([\w.<>]+))?')
 JS_FRAME = re.compile(r"(?m)^\s*at\s+(?:([\w.<>]+)\s+\()?([^\s()]+\.[cm]?[jt]sx?):\d+:\d+\)?")
+TS_DIAG = re.compile(r"(?m)(?:^|\s)([^\s():]+\.[cm]?[jt]sx?)\(\d+,\d+\):\s*(?:error|warning)\s+(TS\d+)\b")
+FILE_DIAG = re.compile(
+    r"(?m)(?:^|\s)([^\s():]+\.(?:[cm]?[jt]sx?|py|go|rs|java|c|cc|cpp|h|rb)):\d+(?::\d+)?:\s*(?:error|warning)?\s*\[?((?:TS|CS|E|W)\d{3,5}|[A-Z]\d{3,4})\]?"
+)
+DIAG_CODE = re.compile(r"\b((?:TS|CS|E)\d{4})\b")
 HTTP_CODE = re.compile(r"\bHTTP(?:/\d(?:\.\d)?)?\s+(\d{3})\b", re.IGNORECASE)
 EXIT_CODE = re.compile(r"(?im)^(?:KGE_CHECK_EXIT=|Process exited with code |Exit code:\s*)(-?\d+)\s*$")
+
+
+def _normalize_frame(file, name, root):
+    file = file.replace("\\", "/")
+    if any(part in file for part in ("/site-packages/", "/dist-packages/", "/node_modules/", "/lib/python")):
+        return ""
+    if root and file.startswith(str(root).replace("\\", "/") + "/"):
+        file = file[len(str(root)) + 1:]
+    elif file.startswith("/") or ":" in file:
+        file = file.rsplit("/", 1)[-1]
+    if not re.fullmatch(r"[\w./-]+\.[A-Za-z0-9]+", file):
+        return ""
+    # Basenames survive relocation and absolute worktree paths in copied stack traces.
+    function = f"::{name}" if re.fullmatch(r"[\w.]+", name or "") else ""
+    return file.rsplit("/", 1)[-1] + function
 
 
 def error_signature(text, root=None, exit_code=None):
@@ -339,33 +502,34 @@ def error_signature(text, root=None, exit_code=None):
     http = HTTP_CODE.findall(text)
     exits = EXIT_CODE.findall(text)
     exit_value = exits[-1] if exits else exit_code
-    frames = [*PY_FRAME.findall(text), *((file, name) for name, file in JS_FRAME.findall(text))]
+    ts_diags = TS_DIAG.findall(text)
+    file_diags = FILE_DIAG.findall(text)
+    diag_codes = [code for _, code in (*ts_diags, *file_diags)] or DIAG_CODE.findall(text)
+    frames = [
+        *PY_FRAME.findall(text),
+        *((file, name) for name, file in JS_FRAME.findall(text)),
+        *((file, "") for file, _ in (*ts_diags, *file_diags)),
+    ]
     relative = []
     for file, name in reversed(frames):
-        file = file.replace("\\", "/")
-        if any(part in file for part in ("/site-packages/", "/dist-packages/", "/node_modules/", "/lib/python")):
+        normalized = _normalize_frame(file, name, root)
+        if not normalized:
             continue
-        if root and file.startswith(str(root).replace("\\", "/") + "/"):
-            file = file[len(str(root)) + 1:]
-        elif file.startswith("/") or ":" in file:
-            file = file.rsplit("/", 1)[-1]
-        if not re.fullmatch(r"[\w./-]+\.[A-Za-z0-9]+", file):
-            continue
-        # Basenames survive relocation and absolute worktree paths in copied stack traces.
-        function = f"::{name}" if re.fullmatch(r"[\w.]+", name or "") else ""
-        relative.append(file.rsplit("/", 1)[-1] + function)
+        relative.append(normalized)
         if len(relative) == 3:
             break
     if kinds:
         label = kinds[-1]
+    elif diag_codes:
+        label = diag_codes[-1]
     elif http:
         label = "HTTP " + http[-1]
-    elif exit_value is not None and str(exit_value) != "0":
+    elif exit_value is not None and str(exit_value) != "0" and relative:
         label = "Exit " + str(exit_value)
     else:
         return "", ""
     parts = [label, *dict.fromkeys(relative)]
-    if http and kinds:
+    if http and (kinds or diag_codes):
         parts.append("HTTP " + http[-1])
     summary = " | ".join(parts)
     return hashlib.blake2s(summary.encode(), digest_size=12).hexdigest(), summary
@@ -376,7 +540,7 @@ def remember_failure(cx, root, state, log, kind, exit_code=None):
     if not signature:
         return "", False
     scope = state.get("scope", "")
-    material = "\0".join((scope, signature, *sorted(state["edits"])))
+    material = "\0".join((scope, kind, signature, *sorted(state["edits"])))
     slug = "dead-end:" + hashlib.blake2s(material.encode(), digest_size=10).hexdigest()
     original = cx.execute("SELECT failures FROM nodes WHERE slug=?", (slug,)).fetchone()
     count = (original[0] if original else 0) + 1

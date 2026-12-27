@@ -31,10 +31,11 @@ def phrase_matches(cx, words, scope=""):
         batch = query_terms[offset:offset + 500]
         placeholders = ",".join("?" for _ in batch)
         rows = cx.execute(f"""
-            SELECT a.phrase,a.kind,a.target FROM aliases a
+            SELECT a.phrase,a.kind,a.target,a.scope FROM aliases a
             LEFT JOIN nodes n ON a.kind='kw' AND n.slug=substr(a.target,2)
-            WHERE a.phrase IN ({placeholders}) AND (a.kind='out' OR n.scope IN ('*',?))
-        """, (*batch, scope))
+            WHERE a.phrase IN ({placeholders}) AND a.scope IN ('*',?) AND (a.kind='out' OR n.scope IN ('*',?))
+            ORDER BY CASE WHEN a.scope='*' THEN 0 ELSE 1 END
+        """, (*batch, scope, scope))
         candidates.update((row["phrase"], row) for row in rows)
 
     occupied = set()
@@ -56,12 +57,12 @@ def phrase_matches(cx, words, scope=""):
 
     query = " OR ".join(f'"{gram}"' for gram in grams[:128])
     fuzzy = cx.execute("""
-        SELECT aliases.phrase, aliases.kind, aliases.target FROM aliases_fts
+        SELECT aliases.phrase, aliases.kind, aliases.target, aliases.scope FROM aliases_fts
         JOIN aliases ON aliases.rowid=aliases_fts.rowid
         LEFT JOIN nodes n ON aliases.kind='kw' AND n.slug=substr(aliases.target,2)
-        WHERE aliases_fts MATCH ? AND (aliases.kind='out' OR n.scope IN ('*',?))
-        ORDER BY rank, aliases.phrase LIMIT 32
-    """, (query, scope))
+        WHERE aliases_fts MATCH ? AND aliases.scope IN ('*',?) AND (aliases.kind='out' OR n.scope IN ('*',?))
+        ORDER BY rank, CASE WHEN aliases.scope='*' THEN 1 ELSE 0 END, aliases.phrase LIMIT 32
+    """, (query, scope, scope))
     scores = []
     matched = {row["phrase"] for row in matches}
     for row in fuzzy:
@@ -143,9 +144,15 @@ def compile_prompt(cx, raw, scope=""):
     nodes = cx.execute("SELECT slug,where_ref,last_hit_turn FROM nodes WHERE scope IN ('*',?)", (scope,)).fetchall()
     degrees = dict(cx.execute("""
         SELECT slug,count(*) FROM (
-            SELECT src AS slug FROM edges UNION ALL SELECT dst FROM edges
+            SELECT e.src AS slug FROM edges e
+            JOIN nodes a ON a.slug=e.src JOIN nodes b ON b.slug=e.dst
+            WHERE a.scope IN ('*',?) AND b.scope IN ('*',?)
+            UNION ALL
+            SELECT e.dst AS slug FROM edges e
+            JOIN nodes a ON a.slug=e.src JOIN nodes b ON b.slug=e.dst
+            WHERE a.scope IN ('*',?) AND b.scope IN ('*',?)
         ) GROUP BY slug
-    """).fetchall())
+    """, (scope, scope, scope, scope)).fetchall())
     scores = scorer.score_terms(terms, nodes, db.get_meta(cx, "turn", 0), degrees)
 
     keywords = {}
@@ -176,5 +183,6 @@ def compile_prompt(cx, raw, scope=""):
         if scorer.tier(scores[term]) != 3:
             keywords.update(dict.fromkeys(identities.get(symbol_key(term.removeprefix("#")), ())))
 
-    cx.executemany("UPDATE aliases SET hits=hits+1 WHERE phrase=?", ((a["phrase"],) for a in aliases))
+    cx.executemany("UPDATE aliases SET hits=hits+1 WHERE phrase=? AND scope=?",
+                   ((a["phrase"], a["scope"]) for a in aliases))
     return CompiledPrompt(tuple(keywords), tuple(outputs), est_tokens(raw))

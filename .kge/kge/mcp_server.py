@@ -16,7 +16,8 @@ else:
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TEXT = {"type": "string"}
 UNIT = {"type": "number", "minimum": 0, "maximum": 1}
-BUDGET = {"type": "integer", "minimum": 1, "maximum": 4096}
+MIN_BUDGET = packer.est_tokens(json.dumps({}))
+BUDGET = {"type": "integer", "minimum": MIN_BUDGET, "maximum": 4096}
 TOOLS = {
     "kge_expand": ("Read a node, inherited directives, live staleness and incident links.",
                    {"slug": TEXT, "max_tokens": BUDGET}, ("slug",)),
@@ -47,8 +48,8 @@ def list_tools():
 
 
 def budgeted(nodes, limit, recalled):
-    if type(limit) is not int or not 1 <= limit <= BUDGET["maximum"]:
-        raise ValueError("Expected a max_tokens integer between 1 and 4096")
+    if type(limit) is not int or not MIN_BUDGET <= limit <= BUDGET["maximum"]:
+        raise ValueError(f"Expected a max_tokens integer between {MIN_BUDGET} and {BUDGET['maximum']}")
     lines = []
     for node in nodes:
         for form in ("full", "terse", "pointer"):
@@ -129,7 +130,7 @@ def call_tool(cx, root, name, args):
             db.link(cx, **args)
             return {"linked": True}
         if name == "kge_learn_alias":
-            return {"phrase": db.learn_alias(cx, **args)}
+            return {"phrase": db.learn_alias(cx, **args, scope=scope or "*")}
         session_id = args["session_id"]
         anchors = args["anchors"]
         if not isinstance(session_id, str) or not 1 <= len(session_id) <= 128:
@@ -138,11 +139,14 @@ def call_tool(cx, root, name, args):
             raise ValueError("Expected up to eight keyword anchors")
         anchors = list(dict.fromkeys(db.slug_id(anchor) for anchor in anchors))
         delta = db.clean_text(args["delta"], 240)
-        previous = cx.execute("SELECT anchors,delta FROM sessions WHERE session_id=?",
+        session_scope = scope or "*"
+        previous = cx.execute("SELECT anchors,delta,scope FROM sessions WHERE session_id=?",
                               (session_id,)).fetchone()
-        if previous and (previous["anchors"], previous["delta"]) == (" ".join(anchors), delta):
+        if previous and (previous["anchors"], previous["delta"], previous["scope"] or "*") == (
+            " ".join(anchors), delta, session_scope
+        ):
             return {"session_id": session_id, "turn": db.get_meta(cx, "turn", 0)}
-        verifier.save_session(cx, session_id, anchors, delta, scope or "*")
+        verifier.save_session(cx, session_id, anchors, delta, session_scope)
         turn = verifier.decay(cx, anchors, scope)
         return {"session_id": session_id, "turn": turn}
 

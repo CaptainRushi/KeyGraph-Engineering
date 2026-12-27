@@ -52,7 +52,11 @@ def fixture_nodes(cx, count, version):
             else:
                 db.upsert_node(cx, slug, where_ref=location, git_hash="42ab9d31", score=0.92,
                                ok_note=NOTE, fail_note=FAIL)
-            db.learn_alias(cx, f"reconcile invoice item {n:03}", "kw", slug)
+            if version == 1:
+                cx.execute("INSERT INTO aliases(phrase,kind,target) VALUES (?,'kw',?)",
+                           (f"reconcile invoice item {n:03}", "#" + slug))
+            else:
+                db.learn_alias(cx, f"reconcile invoice item {n:03}", "kw", slug)
             if n:
                 db.link(cx, f"billing:refresh_token-{n - 1:03}", slug, "depends_on", 0.72)
         for n in range(5):

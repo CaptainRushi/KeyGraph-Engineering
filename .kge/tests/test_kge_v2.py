@@ -79,7 +79,7 @@ class UpgradeTests(unittest.TestCase):
             """)
         for _ in range(2):
             with closing(db.connect(root)) as upgraded:
-                self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], 2)
+                self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], 3)
                 self.assertEqual(upgraded.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
                 self.assertEqual(upgraded.execute("PRAGMA journal_mode").fetchone()[0], "wal")
                 self.assertEqual(
@@ -339,3 +339,207 @@ class UpgradeTests(unittest.TestCase):
             if process.poll() is None:
                 process.terminate()
             process.communicate(timeout=3)
+
+    def test_v2_migrates_aliases_with_node_scope_and_branch_anchors_not_starved(self):
+        root = self.root / "v2"
+        path = root / ".kge" / "memory.sqlite"
+        path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as legacy:
+            legacy.executescript(db.SCHEMA)
+            legacy.executescript(db.MIGRATION_2)
+            legacy.executescript("""
+                PRAGMA user_version=2;
+                INSERT INTO nodes(slug,parent,tier,score,where_ref,git_hash,ok_note,fail_note,out_tokens,last_hit_turn,updated_at,scope)
+                VALUES ('feat',NULL,1,0.95,'','','Branch note','','',0,1,'feature');
+                INSERT INTO aliases(phrase,kind,target) VALUES ('feature term','kw','#feat');
+            """)
+        with closing(db.connect(root)) as upgraded:
+            self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(
+                upgraded.execute("SELECT scope FROM aliases WHERE phrase='feature term'").fetchone()[0], "feature"
+            )
+            self.assertEqual(compiler.compile_prompt(upgraded, "feature term", "feature").keywords, ("feat",))
+            self.assertEqual(compiler.compile_prompt(upgraded, "feature term", "main").keywords, ())
+        for index in range(40):
+            self.pin(f"global-{index:02d}", score=0.85, scope="*")
+        self.pin("branch-top", score=0.98, scope="feature")
+        db.rebalance(self.cx)
+        selected = {row["slug"] for row in db.anchors(self.cx, "feature")}
+        self.assertEqual(len(selected), db.ANCHOR_LIMIT)
+        self.assertIn("branch-top", selected)
+        self.repo()
+        self.git("switch", "-qc", "feature")
+        info = cli.stats(self.cx, self.root)
+        self.assertEqual(info["tier_1"], db.ANCHOR_LIMIT)
+        self.assertEqual(info["index_tokens"], packer.est_tokens(packer.index_line(db.anchors(self.cx, "feature"))))
+
+    def test_import_graphify_hashes_outside_write_lock_and_scopes_aliases(self):
+        self.repo()
+        self.write("src/pay.py", "calculate = 2\n")
+        source = self.write("graph.json", json.dumps({
+            "nodes": [{"id": "a", "label": "Calculate", "source_file": "src/pay.py", "source_location": "L1"}],
+            "links": [],
+        }))
+        seen_tx = []
+        original_read_blob = graph.read_blob
+
+        def spy_read_blob(*args, **kwargs):
+            seen_tx.append(self.cx.in_transaction)
+            return original_read_blob(*args, **kwargs)
+
+        graph.read_blob = spy_read_blob
+        try:
+            import_hints.import_graphify(self.cx, source, self.root)
+            self.git("switch", "-qc", "feature")
+            import_hints.import_graphify(self.cx, source, self.root)
+        finally:
+            graph.read_blob = original_read_blob
+        self.assertTrue(seen_tx)
+        self.assertFalse(any(seen_tx))
+        main_kw = compiler.compile_prompt(self.cx, "Calculate", "main").keywords
+        feat_kw = compiler.compile_prompt(self.cx, "Calculate", "feature").keywords
+        self.assertEqual(len(main_kw), 1)
+        self.assertEqual(len(feat_kw), 1)
+        self.assertNotEqual(main_kw, feat_kw)
+        self.pin("manual-calc", score=0.95, scope="*")
+        db.learn_alias(self.cx, "manual symbol", "kw", "manual-calc", scope="*")
+        other = self.write("graph2.json", json.dumps({
+            "nodes": [{"id": "m", "label": "Manual Symbol", "source_file": "src/pay.py"}], "links": []
+        }))
+        import_hints.import_graphify(self.cx, other, self.root)
+        self.assertEqual(compiler.compile_prompt(self.cx, "Manual Symbol", "feature").keywords, ("manual-calc",))
+
+    def test_mcp_budget_floor_alias_scope_and_session_close_scope(self):
+        self.repo()
+        self.pin("shared", ok_note="Shared note", score=0.90, scope="*")
+        self.assertEqual(mcp_server.BUDGET["minimum"], 2)
+        with self.assertRaises(ValueError):
+            mcp_server.call_tool(self.cx, self.root, "kge_expand", {"slug": "shared", "max_tokens": 1})
+        empty = mcp_server.call_tool(self.cx, self.root, "kge_expand", {"slug": "shared", "max_tokens": 2})
+        self.assertEqual(empty, {})
+        self.assertLessEqual(packer.est_tokens(json.dumps(empty)), 2)
+        self.pin("feat-only", score=0.90, scope="feature")
+        with self.assertRaises(ValueError):
+            mcp_server.call_tool(self.cx, self.root, "kge_learn_alias",
+                                 {"phrase": "hidden alias", "kind": "kw", "target": "feat-only"})
+        first = mcp_server.call_tool(self.cx, self.root, "kge_session_close",
+                                     {"session_id": "s1", "anchors": ["shared"], "delta": "same"})
+        self.git("switch", "-qc", "feature")
+        second = mcp_server.call_tool(self.cx, self.root, "kge_session_close",
+                                      {"session_id": "s1", "anchors": ["shared"], "delta": "same"})
+        self.assertGreater(second["turn"], first["turn"])
+        self.assertEqual(self.cx.execute("SELECT scope FROM sessions WHERE session_id='s1'").fetchone()[0], "feature")
+
+    def test_allowlist_globs_and_header_only_binary_patches(self):
+        self.assertEqual(verifier.verify(("@only_files:src/*.py",), DIFF, {}), [])
+        nested = DIFF.replace("src/pay.py", "src/nested/file.py")
+        self.assertIn("@only_files", str(verifier.verify(("@only_files:src/*.py",), nested, {})))
+        self.assertEqual(verifier.verify(("@only_files:src/**",), nested, {}), [])
+        self.assertEqual(verifier.verify(("@only_files:src/**/*.py",), nested, {}), [])
+        binary = "diff --git a/forbidden.bin b/forbidden.bin\nnew file mode 100644\nGIT binary patch\n"
+        quoted = 'diff --git "a/dir name/forbidden.bin" "b/dir name/forbidden.bin"\nnew file mode 100644\nGIT binary patch\n'
+        allowed_bin = "diff --git a/src/icon.bin b/src/icon.bin\nnew file mode 100644\nGIT binary patch\n"
+        self.assertIn("@only_files", str(verifier.verify(("@only_files:src/**",), binary, {})))
+        self.assertIn("@only_files", str(verifier.verify(("@only_files:src/**",), quoted, {})))
+        self.assertEqual(verifier.verify(("@only_files:src/**",), allowed_bin, {}), [])
+        self.repo()
+        self.write("src/pay.py", "1\n")
+        self.write("src/private/key.py", "secret\n")
+        self.git("add", "src")
+        event, _ = self.prompt("@only_files:src/*.py", 1)
+        self.write("src/private/key.py", "changed\n")
+        blocked = cli.stop(self.cx, self.root, {**event, "last_assistant_message": DIFF})
+        self.assertEqual(blocked["decision"], "block")
+        self.assertIn("@only_files", blocked["reason"])
+
+    def test_distinct_diagnostics_and_check_kind_isolation(self):
+        ts1 = "src/a.ts(10,5): error TS2322: Type 'string' is not assignable.\n"
+        ts2 = "src/b.ts(42,1): error TS2304: Cannot find name 'foo'.\n"
+        self.assertEqual(verifier.error_signature("plain output", self.root, 2), ("", ""))
+        sig1, sum1 = verifier.error_signature(ts1, self.root, 2)
+        sig2, sum2 = verifier.error_signature(ts2, self.root, 2)
+        self.assertTrue(sig1 and sig2 and sig1 != sig2)
+        self.assertNotIn("assignable", sum1)
+        self.assertNotIn("foo", sum2)
+        state = {"scope": "main", "edits": {"src/a.ts": "Update File"}}
+        slug1, rep1 = verifier.remember_failure(self.cx, self.root, state, ts1, "typecheck", 2)
+        slug2, rep2 = verifier.remember_failure(self.cx, self.root, state, ts2, "typecheck", 2)
+        slug3, rep3 = verifier.remember_failure(self.cx, self.root, state, ts1, "tests", 2)
+        self.assertFalse(rep1 or rep2 or rep3)
+        self.assertEqual(len({slug1, slug2, slug3}), 3)
+
+    def test_reported_status_requires_complete_clean_summary(self):
+        tail_event = {"tool_name": "Bash", "tool_input": {"command": "pytest | tail -n 20"}}
+        head_event = {"tool_name": "Bash", "tool_input": {"command": "pytest | head -n 5"}}
+        go_event = {"tool_name": "Bash", "tool_input": {"command": "go test ./... | tail -n 20"}}
+        for event, output, expected in (
+            (tail_event, "2 passed, 1 error in 0.12s\n", {"tests": "failed"}),
+            (tail_event, "2 passed, 0 failed, 0 errors in 0.12s\n", {"tests": "passed"}),
+            (tail_event, "3 passed\n", {}),
+            (head_event, "3 passed in 0.05s\n", {}),
+            (go_event, "ok  \texample/pkg\t0.01s\n", {}),
+            (tail_event, "Ran 2 tests in 0.01s\n\nOK\n", {"tests": "passed"}),
+            (tail_event, "test result: ok. 2 passed; 0 failed; 0 ignored;\n", {"tests": "passed"}),
+        ):
+            event["tool_response"] = {"exit_code": 0, "stdout": output}
+            self.assertEqual(cli.tool_observation(self.root, event)[1], expected, (event["tool_input"], output))
+
+    def test_cochange_prunes_per_scope_and_centrality_hides_other_branch(self):
+        self.repo()
+        self.write("a.py", "1\n")
+        self.write("b.yaml", "1\n")
+        self.git("add", "a.py", "b.yaml")
+        self.git("commit", "-qm", "init")
+        with db.write(self.cx):
+            self.cx.executemany("INSERT INTO files(path) VALUES (?)", ((f"old_{i}.py",) for i in range(cochange.EDGE_LIMIT + 1)))
+            self.cx.executemany(
+                "INSERT INTO cochanges VALUES ('main',1,?,1.0,99999)",
+                ((i,) for i in range(2, cochange.EDGE_LIMIT + 2)),
+            )
+            db.set_meta(self.cx, "cochange:main", {"head": "0" * 40, "tick": 99999})
+        self.git("switch", "-qc", "feature")
+        self.assertEqual(cochange.sync(self.cx, self.root)["commits"], 1)
+        self.assertEqual(self.cx.execute("SELECT count(*) FROM cochanges WHERE scope='feature'").fetchone()[0], 1)
+        self.pin("shared", score=0.90, scope="*")
+        for i in range(10):
+            self.pin(f"shared-{i}", score=0.90, scope="*")
+        for i in range(10):
+            self.pin(f"other-{i}", score=0.90, scope="other")
+        self.cx.execute("UPDATE nodes SET last_hit_turn=0")
+        db.set_meta(self.cx, "turn", 100)
+        # Before linking, 'shared' scores below 0.40 in both scopes.
+        self.assertEqual(compiler.compile_prompt(self.cx, "shared", "other").keywords, ())
+        for i in range(10):
+            db.link(self.cx, "shared", f"other-{i}", "depends_on", 0.90)
+        self.assertEqual(compiler.compile_prompt(self.cx, "shared", "main").keywords, ())
+        self.assertEqual(compiler.compile_prompt(self.cx, "shared", "other").keywords, ("shared",))
+
+    @unittest.skipUnless(hasattr(daemon.socket, "AF_UNIX"), "requires Unix sockets")
+    def test_daemon_failure_falls_back_locally(self):
+        import threading
+
+        shutil.copytree(PACKAGE_DIR / "kge", self.root / ".kge" / "kge",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        sock_path = daemon.location(self.root)
+        sock_path.parent.mkdir(parents=True, exist_ok=True)
+        with daemon.socket.socket(daemon.socket.AF_UNIX, daemon.socket.SOCK_STREAM) as server:
+            server.bind(str(sock_path))
+            server.listen(2)
+
+            def respond_bad():
+                for payload in (b"", b"not-json\n"):
+                    conn, _ = server.accept()
+                    with conn:
+                        conn.recv(4096)
+                        if payload:
+                            conn.sendall(payload)
+
+            worker = threading.Thread(target=respond_bad, daemon=True)
+            worker.start()
+            cmd = [sys.executable, "-S", str(self.root / ".kge" / "kge" / "cli.py"), "hook-session-start"]
+            for _ in range(2):
+                res = subprocess.run(cmd, input="{}", text=True, capture_output=True, check=True, timeout=3)
+                self.assertIn("[KGE-INDEX]", res.stdout)
+            bad_stdin = subprocess.run(cmd, input="{bad", text=True, capture_output=True, timeout=3)
+            self.assertEqual(bad_stdin.returncode, 1)
+            worker.join(timeout=2)

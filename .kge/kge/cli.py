@@ -19,17 +19,23 @@ if __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("hoo
         if _client:
             try:
                 _fast_payload = sys.stdin.buffer.read()
-                _wire = json.dumps([sys.argv[1], 280, None, json.loads(_fast_payload)]).encode()
-                if len(_wire) < daemon.MAX_REQUEST:
-                    _answer = daemon.request(_client, _wire)
-                    if "error" in _answer:
-                        raise ValueError(_answer["error"])
-                    print(json.dumps(_answer["result"], ensure_ascii=False))
-                    raise SystemExit(0)
-                _client.close()
+                _event = json.loads(_fast_payload)
             except (OSError, ValueError) as _error:
+                _client.close()
                 print(f"KGE: {_error}", file=sys.stderr)
                 raise SystemExit(1)
+            try:
+                _wire = json.dumps([sys.argv[1], 280, None, _event]).encode()
+                if len(_wire) < daemon.MAX_REQUEST:
+                    _answer = daemon.request(_client, _wire)
+                    if not isinstance(_answer, dict) or "error" in _answer or "result" not in _answer:
+                        raise ValueError("Invalid daemon response")
+                    print(json.dumps(_answer["result"], ensure_ascii=False))
+                    raise SystemExit(0)
+            except (OSError, ValueError, TypeError):
+                pass
+            finally:
+                _client.close()
 
 from contextlib import closing, nullcontext
 import re
@@ -146,36 +152,42 @@ def pre_prompt(cx, root, event, cap, window, start):
     return additional_context("UserPromptSubmit", packet)
 
 
-def safe_runner(command):
+def _parse_runner(command):
     if not isinstance(command, str) or re.search(r"[\n\r`]|\$\(", command):
-        return [], False
+        return [], ""
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()")
         lexer.whitespace_split = True
         lexer.commenters = ""
         args = list(lexer)
     except ValueError:
-        return [], False
+        return [], ""
     if len(args) >= 4 and args[0] == "cd" and args[2] == "&&":
         if not re.fullmatch(r"[A-Za-z0-9_./-]+", args[1]) or args[1].startswith(("/", "-")) or ".." in args[1].split("/"):
-            return [], False
+            return [], ""
         args = args[3:]
     if args[-3:] == ["2", ">&", "1"]:
         args = args[:-3]
-    piped = "|" in args
-    if piped:
+    tail_cmd = ""
+    if "|" in args:
         bar = args.index("|")
         tail = args[bar + 1:]
         if not tail or tail[0] not in ("tail", "head") or not re.fullmatch(
             r"(?:-n \+?\d{1,6}|-\d{1,6})?", " ".join(tail[1:])
         ):
-            return [], False
+            return [], ""
+        tail_cmd = tail[0]
         args = args[:bar]
         if args[-3:] == ["2", ">&", "1"]:
             args = args[:-3]
     if any(re.fullmatch(r"[;&|<>()]+", arg) for arg in args):
-        return [], False
-    return args, piped
+        return [], ""
+    return args, tail_cmd
+
+
+def safe_runner(command):
+    args, tail_cmd = _parse_runner(command)
+    return args, bool(tail_cmd)
 
 
 def wrapped_runner(args):
@@ -231,14 +243,44 @@ def tool_output(response):
     )
 
 
-def reported_status(output, wrapped):
+PYTEST_COUNT = (
+    r"(?:[1-9]\d*\s+(?:passed|skipped|deselected|xfailed|xpassed|warnings?|rerun|subtests passed)"
+    r"|0\s+(?:failed|errors?|passed|skipped|deselected|xfailed|xpassed|warnings?))"
+)
+PYTEST_SUMMARY = re.compile(
+    rf"^[= ]*{PYTEST_COUNT}(?:,\s*{PYTEST_COUNT})*\s+in\s+[\d.]+s(?:\s*\([^)]*\))?[ =]*$",
+    re.IGNORECASE,
+)
+
+
+def reported_status(output, wrapped, *, truncated_tail=False):
     # The pipeline exit code belongs to head/tail, so require the runner's own receipt or summary.
     marker = re.search(rf"(?m)^{CHECK_STATUS}(-?\d+)[ \t]*$", output) if wrapped else None
     if marker:
         return "passed" if marker[1] == "0" else "failed"
-    if re.search(r"(?im)^FAILED\b|\b[1-9]\d* failed\b|^FAIL\s", output):
+    if re.search(
+        r"(?im)^(?:FAILED|ERROR|ERRORS)\b|\b[1-9]\d*\s+(?:failed|errors?)\b|^FAIL(?:\s|$)|\btest result:\s*FAILED\b",
+        output,
+    ):
         return "failed"
-    if re.search(r"(?im)^Ran [1-9]\d* tests?\b[^\n]*\n+OK\b|\b[1-9]\d* passed\b|^ok[ \t]+\S+\t", output):
+    if truncated_tail:
+        return None
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return None
+    tail_text = "\n".join(lines[-2:])
+    if re.fullmatch(r"Ran [1-9]\d* tests? in [\d.]+s\nOK(?:\s*\([^)]*\))?", tail_text, re.IGNORECASE):
+        if not re.search(r"\b(?:failures|errors)=[1-9]", tail_text, re.IGNORECASE):
+            return "passed"
+    last = lines[-1]
+    if PYTEST_SUMMARY.fullmatch(last) and re.search(r"\b[1-9]\d*\s+passed\b", last, re.IGNORECASE):
+        return "passed"
+    if re.fullmatch(r"test result:\s*ok\.\s*[1-9]\d*\s+passed;\s*0\s+failed;\s*.*", last, re.IGNORECASE):
+        return "passed"
+    window = "\n".join(lines[-6:])
+    if re.search(r"(?m)^(?:Time|Duration)\b", window) and re.search(
+        r"(?m)^Tests:?\s+[^\n]*\b[1-9]\d*\s+passed\b", window
+    ):
         return "passed"
     return None
 
@@ -255,7 +297,8 @@ def tool_observation(root, event):
     status = None
     edits = {}
     shell_tools = ("Bash", "exec_command", "shell_command", "Shell")
-    args, piped = safe_runner(command) if tool in shell_tools else ([], False)
+    args, tail_cmd = _parse_runner(command) if tool in shell_tools else ([], "")
+    piped = bool(tail_cmd)
     wrapped = wrapped_runner(args)
     if isinstance(response, dict):
         exit_code = response.get("exit_code")
@@ -303,7 +346,7 @@ def tool_observation(root, event):
     if kinds:
         output = tool_output(response)
         if (piped and status != "failed") or status is None:
-            status = reported_status(output, wrapped)
+            status = reported_status(output, wrapped, truncated_tail=tail_cmd == "head")
         if status and not (status == "passed" and "tests" in kinds and empty_test_run(output)):
             checks = dict.fromkeys(kinds, status)
     return relative, checks
@@ -418,13 +461,14 @@ def stop(cx, root, event):
 
 def stats(cx, root):
     database = root / ".kge" / "memory.sqlite"
+    branch_anchors = db.anchors(cx, db.branch(root))
     return {
         "db_bytes": database.stat().st_size,
         "wal_bytes": sum(path.stat().st_size for path in database.parent.glob("memory.sqlite-wal")),
         "nodes": cx.execute("SELECT count(*) FROM nodes").fetchone()[0],
         "edges": cx.execute("SELECT count(*) FROM edges").fetchone()[0],
         "aliases": cx.execute("SELECT count(*) FROM aliases").fetchone()[0],
-        "tier_1": len(db.anchors(cx)), "index_tokens": packer.est_tokens(packer.index_line(db.anchors(cx))),
+        "tier_1": len(branch_anchors), "index_tokens": packer.est_tokens(packer.index_line(branch_anchors)),
     }
 
 
