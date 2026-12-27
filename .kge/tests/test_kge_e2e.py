@@ -336,7 +336,9 @@ class KGEEndToEnd(unittest.TestCase):
         lines = self.run_script("mcp_server.py", "\n".join(map(json.dumps, requests)) + "\n")
         messages = {message["id"]: message["result"] for message in map(json.loads, lines.splitlines())}
         self.assertEqual(messages[1]["protocolVersion"], "2025-11-25")
-        self.assertEqual(len(messages[2]["tools"]), 5)
+        self.assertEqual({tool["name"] for tool in messages[2]["tools"]}, {
+            "kge_expand", "kge_expand_many", "kge_pin", "kge_link", "kge_learn_alias", "kge_session_close",
+        })
         self.assertEqual(messages[4]["structuredContent"]["ok_note"], "Verified")
         self.assertTrue(messages[9]["isError"])
         for method, event_name, expected in [

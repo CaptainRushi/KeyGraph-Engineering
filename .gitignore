@@ -1,3 +1,4 @@
 .kge/memory.sqlite
 .kge/memory.sqlite-*
+.kge/hook.sock
 __pycache__/

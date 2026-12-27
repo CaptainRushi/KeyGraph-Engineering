@@ -9,21 +9,26 @@ import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from kge import db, graph, verifier
+    from kge import db, graph, packer, verifier
 else:
-    from . import db, graph, verifier
+    from . import db, graph, packer, verifier
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TEXT = {"type": "string"}
 UNIT = {"type": "number", "minimum": 0, "maximum": 1}
+MIN_BUDGET = packer.est_tokens(json.dumps({}))
+BUDGET = {"type": "integer", "minimum": MIN_BUDGET, "maximum": 4096}
 TOOLS = {
     "kge_expand": ("Read a node, inherited directives, live staleness and incident links.",
-                   {"slug": TEXT}, ("slug",)),
+                   {"slug": TEXT, "max_tokens": BUDGET}, ("slug",)),
+    "kge_expand_many": ("Read multiple nodes within one shared context budget.",
+                        {"slugs": {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 40},
+                         "max_tokens": BUDGET}, ("slugs",)),
     "kge_pin": ("Store or update a verified decision or failed approach.",
                 {"slug": TEXT, "parent": {"type": ["string", "null"]}, "where_ref": TEXT,
                  "ok_note": TEXT, "fail_note": TEXT, "out_tokens": {"anyOf": [
                      TEXT, {"type": "array", "items": TEXT}
-                 ]}, "score": UNIT}, ("slug",)),
+                 ]}, "score": UNIT, "kind": {"enum": db.KINDS}, "scope": TEXT}, ("slug",)),
     "kge_link": ("Store a weighted, directed relationship between two keywords.",
                  {"src": TEXT, "dst": TEXT, "rel": {"enum": db.RELATIONS}, "weight": UNIT},
                  ("src", "dst", "rel", "weight")),
@@ -42,24 +47,68 @@ def list_tools():
     }} for name, (description, properties, required) in TOOLS.items()]
 
 
+def budgeted(nodes, limit, recalled):
+    if type(limit) is not int or not MIN_BUDGET <= limit <= BUDGET["maximum"]:
+        raise ValueError(f"Expected a max_tokens integer between {MIN_BUDGET} and {BUDGET['maximum']}")
+    lines = []
+    for node in nodes:
+        for form in ("full", "terse", "pointer"):
+            line = packer.memory_line(node, form)
+            result = {"memory": "\n".join([*lines, line])}
+            wire = json.dumps(result, ensure_ascii=False)
+            if packer.est_tokens(wire) <= limit:
+                lines.append(line)
+                recalled.append(node.slug)
+                break
+    return {"memory": "\n".join(lines)} if lines else {}
+
+
 def call_tool(cx, root, name, args):
     if name not in TOOLS:
         raise ValueError("Unknown tool")
     _, properties, required = TOOLS[name]
     if not isinstance(args, dict) or not set(required) <= args.keys() <= properties.keys():
         raise ValueError("Tool arguments do not match the input schema")
+    scope = db.branch(root)
     if name == "kge_expand":
-        node = graph.expand(cx, root, args["slug"])
+        node = graph.expand(cx, root, args["slug"], scope)
+        if "max_tokens" in args:
+            recalled = []
+            payload = budgeted((node,), args["max_tokens"], recalled)
+            cx.executemany("UPDATE nodes SET recall_hits=recall_hits+1 WHERE slug=?", ((slug,) for slug in recalled))
+            return payload
+        cx.execute("UPDATE nodes SET recall_hits=recall_hits+1 WHERE slug=?", (node.slug,))
         result = node._asdict()
+        result["recall_hits"] += 1
+        for key in ("ok_note", "fail_note"):
+            result[key] = packer.safe_field(result[key])
+        result["where_ref"] = packer.safe_path(node.where_ref)
+        result["coupled"] = tuple(packer.safe_path(path) for path in node.coupled)
         if node.stale:
             result["warning"] = graph.STALE
         return result
+    if name == "kge_expand_many":
+        slugs = args["slugs"]
+        if not isinstance(slugs, list) or not 1 <= len(slugs) <= 40:
+            raise ValueError("Expected one to forty keyword slugs")
+        hashes = {}
+        nodes = [graph.expand(cx, root, slug, scope, hashes=hashes)
+                 for slug in dict.fromkeys(map(db.slug_id, slugs))]
+        recalled = []
+        payload = budgeted(nodes, args.get("max_tokens", packer.DEFAULT_CAP), recalled)
+        with db.write(cx):
+            cx.executemany("UPDATE nodes SET recall_hits=recall_hits+1 WHERE slug=?", ((slug,) for slug in recalled))
+        return payload
     with db.write(cx):
         if name == "kge_pin":
             slug = db.slug_id(args["slug"])
             existing = cx.execute("SELECT * FROM nodes WHERE slug=?", (slug,)).fetchone()
-            fields = {field: existing[field] for field in ("parent", "where_ref", "ok_note",
-                                                           "fail_note", "out_tokens", "score")} if existing else {}
+            fields = {field: existing[field] for field in (
+                "parent", "where_ref", "out_tokens", "score", "kind", "scope", "err_sig",
+                "git_hash", "line_hash", "window_hash"
+            )} if existing else {}
+            if existing:
+                fields["ok_note"], fields["fail_note"] = db.notes(existing)
             fields.update({key: value for key, value in args.items() if key != "slug"})
             if fields.get("parent") is not None:
                 fields["parent"] = db.slug_id(fields["parent"])
@@ -69,8 +118,10 @@ def call_tool(cx, root, name, args):
             if ref:
                 ref = db.path_ref(ref)
             revalidated = not existing or any(key in args for key in ("where_ref", "ok_note", "fail_note"))
-            fields["git_hash"] = (graph.blob_hash(root, ref, time.monotonic() + graph.LOOKUP_SECONDS)
-                                  if revalidated else existing["git_hash"])
+            if revalidated:
+                fields["git_hash"], fields["line_hash"], fields["window_hash"] = graph.anchor_hashes(
+                    root, ref, time.monotonic() + graph.LOOKUP_SECONDS
+                )
             stored = db.upsert_node(cx, slug, **fields)
             if stored:
                 db.rebalance(cx)
@@ -79,7 +130,7 @@ def call_tool(cx, root, name, args):
             db.link(cx, **args)
             return {"linked": True}
         if name == "kge_learn_alias":
-            return {"phrase": db.learn_alias(cx, **args)}
+            return {"phrase": db.learn_alias(cx, **args, scope=scope or "*")}
         session_id = args["session_id"]
         anchors = args["anchors"]
         if not isinstance(session_id, str) or not 1 <= len(session_id) <= 128:
@@ -88,12 +139,15 @@ def call_tool(cx, root, name, args):
             raise ValueError("Expected up to eight keyword anchors")
         anchors = list(dict.fromkeys(db.slug_id(anchor) for anchor in anchors))
         delta = db.clean_text(args["delta"], 240)
-        previous = cx.execute("SELECT anchors,delta FROM sessions WHERE session_id=?",
+        session_scope = scope or "*"
+        previous = cx.execute("SELECT anchors,delta,scope FROM sessions WHERE session_id=?",
                               (session_id,)).fetchone()
-        if previous and (previous["anchors"], previous["delta"]) == (" ".join(anchors), delta):
+        if previous and (previous["anchors"], previous["delta"], previous["scope"] or "*") == (
+            " ".join(anchors), delta, session_scope
+        ):
             return {"session_id": session_id, "turn": db.get_meta(cx, "turn", 0)}
-        verifier.save_session(cx, session_id, anchors, delta)
-        turn = verifier.decay(cx, anchors)
+        verifier.save_session(cx, session_id, anchors, delta, session_scope)
+        turn = verifier.decay(cx, anchors, scope)
         return {"session_id": session_id, "turn": turn}
 
 
@@ -132,7 +186,7 @@ def dispatch(cx, root, request):
         except (ValueError, TypeError, sqlite3.IntegrityError) as error:
             result = {"content": [{"type": "text", "text": str(error)}], "isError": True}
         else:
-            result = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+            result = {"content": [{"type": "text", "text": payload.get("memory", json.dumps(payload, ensure_ascii=False))}],
                       "structuredContent": payload}
     else:
         return rpc_error(request_id, -32601, "Method not found")
@@ -158,6 +212,7 @@ def main():
                     response = dispatch(cx, root, request)
                 except (OSError, sqlite3.Error):
                     response = rpc_error(request.get("id"), -32603, "KGE storage error")
+                db.maintain(cx, root)
             if response is not None:
                 print(json.dumps(response, ensure_ascii=False), flush=True)
 
