@@ -15,7 +15,7 @@ import unittest
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
 
-from kge import cli, compiler, db, graph, packer, scorer, verifier  # noqa: E402
+from kge import cli, compiler, db, graph, mcp_server, packer, scorer, verifier  # noqa: E402
 
 
 DIFF = """diff --git a/src/auth.py b/src/auth.py
@@ -75,6 +75,33 @@ class KGEEndToEnd(unittest.TestCase):
         self.assertAlmostEqual(scorer.salience(1, 0.5, 0, 1), 0.65)
         with self.assertRaisesRegex(ValueError, "cycle"):
             self.pin("auth-module", parent="jwt-refresh-race")
+
+    def test_exact_alias_lookup_is_indexed_even_with_a_common_first_word(self):
+        self.pin("auth:token")
+        with db.write(self.cx):
+            self.cx.executemany("INSERT INTO aliases(phrase,kind,target) VALUES (?,'out','@no_prose')",
+                                ((f"refresh unrelated alias {i}",) for i in range(10_000)))
+            db.learn_alias(self.cx, "refresh", "out", "@no_prose")
+            db.learn_alias(self.cx, "refresh credentials", "kw", "#auth:token")
+        steps = []
+        self.cx.set_progress_handler(lambda: steps.append(1) or 0, 1000)
+        try:
+            compiled = compiler.compile_prompt(self.cx, "refresh credentials")
+        finally:
+            self.cx.set_progress_handler(None, 0)
+        self.assertEqual(compiled.keywords, ("auth:token",))
+        self.assertEqual(compiled.out_tokens, ())
+        self.assertLess(len(steps), 5, "Exact alias lookup scanned unrelated aliases")
+
+    def test_partial_pins_preserve_anchor_and_bridge_scores(self):
+        for slug, score, tier in (("auth:anchor", 0.95, 1), ("auth:bridge", 0.5, 2)):
+            with self.subTest(slug=slug):
+                mcp_server.call_tool(self.cx, self.root, "kge_pin", {"slug": slug, "score": score})
+                mcp_server.call_tool(self.cx, self.root, "kge_pin", {"slug": slug, "ok_note": "Updated"})
+                node = mcp_server.call_tool(self.cx, self.root, "kge_expand", {"slug": slug})
+                self.assertEqual((node["stored_score"], node["tier"], node["ok_note"]), (score, tier, "Updated"))
+        mcp_server.call_tool(self.cx, self.root, "kge_pin", {"slug": "auth:bridge", "score": 0.9})
+        self.assertEqual(graph.expand(self.cx, self.root, "auth:bridge").stored_score, 0.9)
 
     def test_staleness_and_two_hop_threshold(self):
         path = self.root / "auth.py"
@@ -162,20 +189,21 @@ class KGEEndToEnd(unittest.TestCase):
         self.assertFalse(verifier.verify(("@diff_only", "@no_prose"), DIFF + DIFF, {}))
 
     def test_tool_evidence_is_turn_scoped_and_only_paths_are_saved(self):
+        subprocess.run(["git", "init", "-q", self.root], check=True)
         event = {"session_id": "abc", "turn_id": "one", "prompt": "@keep_tests @strict_ts"}
         cli.pre_prompt(self.cx, self.root, event, 280, None, time.monotonic())
         shell = {**event, "tool_name": "Bash", "tool_input": {"command": "npm test"},
                  "tool_response": "Process exited with code 0\nOutput:\nRAW-TEST-LOG"}
         edits, checks = cli.tool_observation(self.root, shell)
         self.assertEqual(checks, {"tests": "passed"})
-        cli.post_tool(self.cx, shell, edits, checks)
+        cli.post_tool(self.cx, self.root, shell, edits, checks)
         (self.root / "code.py").write_text("answer = 42\n", encoding="utf-8")
         patch = {**event, "tool_name": "apply_patch", "cwd": str(self.root),
                  "tool_input": {"command": "*** Begin Patch\n*** Update File: code.py\n-raw private body"},
                  "tool_response": "Success. Updated the following files:\nM code.py"}
         edits, checks = cli.tool_observation(self.root, patch)
         self.assertEqual(edits, {"code.py": "Update File"})
-        cli.post_tool(self.cx, patch, edits, checks)
+        cli.post_tool(self.cx, self.root, patch, edits, checks)
         state = db.get_meta(self.cx, "pending:abc")
         self.assertNotIn("tests", state["evidence"])
         self.assertNotIn("raw private body", str(state))
@@ -183,13 +211,92 @@ class KGEEndToEnd(unittest.TestCase):
         self.assertEqual(len(verifier.verify(state["outputs"], "", state["evidence"])), 2)
         for command in ("npm test", "npx tsc --noEmit"):
             shell["tool_input"]["command"] = command
-            cli.post_tool(self.cx, shell, *cli.tool_observation(self.root, shell))
+            cli.post_tool(self.cx, self.root, shell, *cli.tool_observation(self.root, shell))
         self.assertEqual(cli.stop(self.cx, self.root, event), {})
         self.assertIsNone(db.get_meta(self.cx, "pending:abc"))
         row = self.cx.execute("SELECT where_ref,ok_note FROM nodes").fetchone()
         self.assertEqual(row["where_ref"], "code.py")
         self.assertIn("tests passed", row["ok_note"])
         self.assertNotIn("RAW-TEST-LOG", "\n".join(self.cx.iterdump()))
+
+    def test_unreported_shell_edits_invalidate_successful_verification(self):
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        (self.root / ".gitignore").write_text("__pycache__/\nignored.log\n", encoding="utf-8")
+        (self.root / "calculation.py").write_text("answer = 41\n", encoding="utf-8")
+        (self.root / "test_code.py").write_text(
+            "import unittest\nfrom calculation import answer\n"
+            "class Smoke(unittest.TestCase):\n"
+            "    def test_answer(self):\n"
+            "        self.assertGreater(answer, 0)\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "calculation.py", "test_code.py"], cwd=self.root, check=True)
+        event = {"session_id": "shell-edit", "turn_id": "one", "prompt": "@keep_tests @strict_ts"}
+        cli.pre_prompt(self.cx, self.root, event, 280, None, time.monotonic())
+
+        def run_checks():
+            result = subprocess.run([sys.executable, "-m", "unittest", "test_code"], cwd=self.root,
+                                    check=True, capture_output=True, text=True)
+            test_event = {**event, "tool_name": "Bash",
+                          "tool_input": {"command": "python3 -m unittest test_code"},
+                          "tool_response": {"exit_code": result.returncode, "stderr": result.stderr}}
+            cli.post_tool(self.cx, self.root, test_event, *cli.tool_observation(self.root, test_event))
+            cli.post_tool(self.cx, self.root, event, {}, {"typecheck": "passed"})
+
+        run_checks()
+        (self.root / "ignored.log").write_text("ignored output", encoding="utf-8")
+        receipts = db.get_meta(self.cx, "pending:shell-edit")["check_fingerprints"]
+        self.assertEqual(set(receipts.values()), {verifier.worktree_fingerprint(self.root)})
+
+        for target in ("calculation.py", "new.py"):
+            command = [sys.executable, "-c",
+                       f"from pathlib import Path; Path({target!r}).write_text('answer = 42\\n')"]
+            result = subprocess.run(command, cwd=self.root, check=True)
+            mutation = {**event, "tool_name": "Bash", "tool_input": {"command": " ".join(command)},
+                        "tool_response": {"exit_code": result.returncode}}
+            self.assertEqual(cli.tool_observation(self.root, mutation), ({}, {}))
+            stopped = cli.stop(self.cx, self.root, event)
+            self.assertEqual(stopped["decision"], "block")
+            self.assertIn("@keep_tests", stopped["reason"])
+            self.assertIn("@strict_ts", stopped["reason"])
+            self.assertEqual(db.get_meta(self.cx, "pending:shell-edit")["evidence"], {})
+            run_checks()
+        self.assertEqual(cli.stop(self.cx, self.root, event), {})
+
+    def test_test_runner_listing_and_help_do_not_produce_receipts(self):
+        for command in (
+            "pytest --collect-only", "python -m unittest --help", "pytest --co",
+            "npm test -- --listTests", "yarn test --dry-run", "cargo test --no-run",
+            "go test -list .", "pytest --version", "python3 .kge/kge/cli.py check -- pytest --collectonly",
+        ):
+            with self.subTest(command=command):
+                event = {"tool_name": "Bash", "tool_input": {"command": command},
+                         "tool_response": {"exit_code": 0}}
+                self.assertEqual(cli.tool_observation(self.root, event)[1], {})
+        help_run = subprocess.run([sys.executable, "-m", "unittest", "--help"], cwd=self.root,
+                                  check=True, capture_output=True, text=True)
+        event = {"tool_name": "Bash", "tool_input": {"command": "python3 -m unittest --help"},
+                 "tool_response": {"exit_code": help_run.returncode, "stdout": help_run.stdout}}
+        self.assertEqual(cli.tool_observation(self.root, event)[1], {})
+
+        observed = subprocess.run([sys.executable, "-m", "unittest"], cwd=self.root,
+                                  capture_output=True, text=True)
+        self.assertIn("Ran 0 tests", observed.stderr)
+        # Older supported Python releases exit successfully when discovery finds no tests.
+        event = {"tool_name": "Bash", "tool_input": {"command": "python3 -m unittest"},
+                 "tool_response": {"exit_code": 0, "stderr": observed.stderr}}
+        self.assertEqual(cli.tool_observation(self.root, event)[1], {})
+        for command, empty, executed in (
+            ("go test ./...", "ok  \texample/pkg\t0.002s [no tests to run]\n",
+             "ok  \texample/real\t0.004s\n"),
+            ("cargo test", "test result: ok. 0 passed; 0 failed; 1 ignored;\n",
+             "test result: ok. 1 passed; 0 failed; 0 ignored;\n"),
+        ):
+            event["tool_input"]["command"] = command
+            event["tool_response"] = {"exit_code": 0, "stdout": empty}
+            self.assertEqual(cli.tool_observation(self.root, event)[1], {})
+            event["tool_response"]["stdout"] += executed
+            self.assertEqual(cli.tool_observation(self.root, event)[1], {"tests": "passed"})
 
     def test_native_shell_receipts_preserve_the_exit_status(self):
         runner = str(PACKAGE_DIR / "kge" / "cli.py")

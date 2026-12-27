@@ -19,6 +19,16 @@ PATCH_PATH = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to): (.
 TEST_PATH = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_|[._](?:test|spec)\.[^.]+$")
 CHECK_STATUS = "KGE_CHECK_EXIT="
 COMMANDS = ("hook-session-start", "hook-pre-prompt", "hook-post-tool", "hook-stop", "stats")
+NON_EXECUTION_FLAGS = frozenset({
+    "--help", "--version", "--collect-only", "--collectonly", "--co", "--list", "--list-tests",
+    "--listtests", "--list-test-files", "--listtestfiles", "--dry-run", "--dryrun", "--no-run",
+    "--setup-only", "--setup-plan", "--fixtures", "--fixtures-per-test", "--markers", "--if-present",
+    "--passwithnotests", "--pass-with-no-tests", "--showconfig", "--show-config", "--listfilesonly",
+    "-help", "-list", "-dry-run",
+})
+ZERO_TEST_OUTPUT = re.compile(r"(?im)^(?:Ran 0 tests?\b|[= ]*no tests (?:ran|found)\b|No test files found\b)")
+GO_TEST_SUMMARY = re.compile(r"(?m)^(?:ok|\?)[ \t]*\t[^\n]+")
+CARGO_TEST_COUNTS = re.compile(r"(?m)^test result: [^.]+\. (\d+) passed; (\d+) failed;")
 
 
 def additional_context(event, packet):
@@ -73,14 +83,18 @@ def command_checks(command):
         return ()
     if not args or re.search(r"[;&|<>\n\r`]", command):
         return ()
-    if len(args) >= 5 and Path(args[1]).as_posix() == ".kge/kge/cli.py" and args[2:4] == ["check", "--"]:
+    python = r"python(?:3(?:\.\d+)?)?"
+    if (len(args) >= 5 and re.fullmatch(python, Path(args[0]).name)
+        and Path(args[1]).as_posix() == ".kge/kge/cli.py" and args[2:4] == ["check", "--"]):
         args = args[4:]
+    if any(arg in ("-h", "-V") or arg.split("=", 1)[0].lower() in NON_EXECUTION_FLAGS for arg in args[1:]):
+        return ()
     if args[:2] in (["npm", "test"], ["pnpm", "test"], ["yarn", "test"]) or args[:3] in (
         ["npm", "run", "test"], ["pnpm", "run", "test"], ["yarn", "run", "test"]
     ):
         return ("tests",)
     if args[0] in ("pytest", "vitest") or (
-        re.fullmatch(r"python(?:3(?:\.\d+)?)?", args[0]) and len(args) >= 3
+        re.fullmatch(python, Path(args[0]).name) and len(args) >= 3
         and args[1] == "-m" and args[2] in ("unittest", "pytest")
     ) or args[:2] in (["go", "test"], ["cargo", "test"]) or args[:3] == ["uv", "run", "pytest"]:
         return ("tests",)
@@ -89,6 +103,16 @@ def command_checks(command):
                         ["yarn", "run", "typecheck"]) or args[:2] == ["yarn", "typecheck"]):
         return ("typecheck",)
     return ()
+
+
+def empty_test_run(output):
+    if ZERO_TEST_OUTPUT.search(output):
+        return True
+    go_results = GO_TEST_SUMMARY.findall(output)
+    if go_results and all(line.endswith(("[no test files]", "[no tests to run]")) for line in go_results):
+        return True
+    cargo_counts = CARGO_TEST_COUNTS.findall(output)
+    return bool(cargo_counts and all(count == ("0", "0") for count in cargo_counts))
 
 
 def tool_observation(root, event):
@@ -145,6 +169,12 @@ def tool_observation(root, event):
             continue
     shell_tools = ("Bash", "exec_command", "shell_command", "Shell")
     checks = {kind: status for kind in command_checks(command)} if status and tool in shell_tools else {}
+    if checks.get("tests") == "passed":
+        output = response if isinstance(response, str) else "\n".join(
+            value for field in ("output", "stdout", "stderr") if isinstance(value := response.get(field), str)
+        )
+        if empty_test_run(output):
+            checks.pop("tests")
     return relative, checks
 
 
@@ -152,8 +182,9 @@ def same_turn(state, event):
     return bool(state) and (not event.get("turn_id") or state["turn_id"] == event["turn_id"])
 
 
-def post_tool(cx, event, edits, checks):
+def post_tool(cx, root, event, edits, checks):
     key = state_key(event)
+    snapshot = verifier.worktree_fingerprint(root) if "passed" in checks.values() else None
     with db.write(cx):
         state = db.get_meta(cx, key)
         if not same_turn(state, event):
@@ -164,25 +195,47 @@ def post_tool(cx, event, edits, checks):
             if call_id in seen:
                 return {}
             state["observed_tools"] = [*seen[-127:], call_id]
+        fingerprints = state.setdefault("check_fingerprints", {})
         if edits:
             state["edits"] = dict(list({**state["edits"], **edits}.items())[:64])
             state["evidence"].pop("tests", None)
             state["evidence"].pop("typecheck", None)
+            fingerprints.clear()
             state["evidence"]["deleted_test"] = any(
                 operation == "Delete File" and TEST_PATH.search(path)
                 for path, operation in state["edits"].items()
             )
-        state["evidence"].update(checks)
+        for kind, status in checks.items():
+            fingerprints.pop(kind, None)
+            if status == "passed" and snapshot is None:
+                state["evidence"].pop(kind, None)
+                continue
+            if status == "passed":
+                fingerprints[kind] = snapshot
+            state["evidence"][kind] = status
         db.set_meta(cx, key, state)
     return {}
 
 
 def stop(cx, root, event):
     key = state_key(event)
+    pending = db.get_meta(cx, key)
+    if not same_turn(pending, event):
+        return {}
+    snapshot = None
+    if any(pending["evidence"].get(kind) == "passed" for kind in ("tests", "typecheck")):
+        snapshot = verifier.worktree_fingerprint(root)
     with db.write(cx):
         state = db.get_meta(cx, key)
         if not same_turn(state, event):
             return {}
+        fingerprints = state.get("check_fingerprints", {})
+        for kind in ("tests", "typecheck"):
+            if state["evidence"].get(kind) == "passed" and (
+                snapshot is None or fingerprints.get(kind) != snapshot
+            ):
+                state["evidence"].pop(kind)
+                fingerprints.pop(kind, None)
         errors = verifier.verify(state["outputs"], event.get("last_assistant_message") or "",
                                  state["evidence"])
         if errors and state["retries"] < verifier.MAX_RETRIES:
@@ -253,7 +306,7 @@ def run(command, root, cap, window, start):
             elif command == "hook-pre-prompt":
                 result = pre_prompt(cx, root, event, cap, window, start)
             elif command == "hook-post-tool":
-                result = post_tool(cx, event, edits, checks)
+                result = post_tool(cx, root, event, edits, checks)
             elif command == "hook-stop":
                 result = stop(cx, root, event)
             else:

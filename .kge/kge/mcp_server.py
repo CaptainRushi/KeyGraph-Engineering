@@ -59,7 +59,7 @@ def call_tool(cx, root, name, args):
             slug = db.slug_id(args["slug"])
             existing = cx.execute("SELECT * FROM nodes WHERE slug=?", (slug,)).fetchone()
             fields = {field: existing[field] for field in ("parent", "where_ref", "ok_note",
-                                                           "fail_note", "out_tokens")} if existing else {}
+                                                           "fail_note", "out_tokens", "score")} if existing else {}
             fields.update({key: value for key, value in args.items() if key != "slug"})
             if fields.get("parent") is not None:
                 fields["parent"] = db.slug_id(fields["parent"])

@@ -2,19 +2,72 @@
 
 import hashlib
 import math
+import os
 import re
+import stat
+import subprocess
 import time
 
 from . import db, graph
 
 MAX_RETRIES = 3
 DECAY = 0.04
+WORKTREE_TIMEOUT = 3
 HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: |$)")
 DIFF_METADATA = (
     "index ", "old mode ", "new mode ", "new file mode ", "deleted file mode ",
     "similarity index ", "dissimilarity index ", "rename from ", "rename to ",
     "copy from ", "copy to ",
 )
+
+
+def worktree_fingerprint(root):
+    """Hash tracked and nonignored files without recording their contents."""
+    deadline = time.monotonic() + WORKTREE_TIMEOUT
+    try:
+        listing = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=root, capture_output=True, check=True, timeout=WORKTREE_TIMEOUT,
+        ).stdout
+        digest = hashlib.sha256()
+        for name in sorted(set(listing.split(b"\0"))):
+            if not name or name == b".kge/memory.sqlite" or name.startswith(b".kge/memory.sqlite-"):
+                continue
+            if time.monotonic() >= deadline:
+                return None
+            path = root / os.fsdecode(name)
+            digest.update(name + b"\0")
+            if not path.parent.resolve().is_relative_to(root):
+                return None
+            try:
+                mode = path.lstat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                digest.update(b"missing\0")
+                continue
+            digest.update(f"{mode}\0".encode())
+            if stat.S_ISLNK(mode):
+                digest.update(hashlib.sha256(os.fsencode(os.readlink(path))).digest())
+            elif stat.S_ISREG(mode):
+                content = hashlib.sha256()
+                flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+                flags |= getattr(os, "O_BINARY", 0)
+                with os.fdopen(os.open(path, flags), "rb") as source:
+                    before = os.fstat(source.fileno())
+                    if not stat.S_ISREG(before.st_mode):
+                        return None
+                    while chunk := source.read(64 * 1024):
+                        if time.monotonic() >= deadline:
+                            return None
+                        content.update(chunk)
+                    after = path.lstat()
+                    if (before.st_ino, before.st_size, before.st_ctime_ns, before.st_mtime_ns) != (
+                        after.st_ino, after.st_size, after.st_ctime_ns, after.st_mtime_ns
+                    ):
+                        return None
+                digest.update(content.digest())
+        return digest.hexdigest()
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
 
 
 def diff_status(text):

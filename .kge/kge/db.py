@@ -10,6 +10,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 ANCHOR_LIMIT = 40
+MAX_ALIAS_CHARS = 120
 RELATIONS = ("causes", "fixes", "depends_on", "breaks", "part_of")
 SLUG = r"[a-z0-9][a-z0-9_-]*(?::[a-z0-9][a-z0-9_-]*)*"
 DIRECTIVE = r"@[a-z][a-z0-9_]*"
@@ -237,8 +238,8 @@ def normalize_phrase(value):
 
 def learn_alias(cx, phrase, kind, target):
     phrase = normalize_phrase(phrase)
-    if not phrase or len(phrase) > 120:
-        raise ValueError("Alias phrase must contain 1–120 characters")
+    if not phrase or len(phrase) > MAX_ALIAS_CHARS:
+        raise ValueError(f"Alias phrase must contain 1–{MAX_ALIAS_CHARS} characters")
     if kind == "kw":
         slug = slug_id(target)
         if not cx.execute("SELECT 1 FROM nodes WHERE slug=?", (slug,)).fetchone():

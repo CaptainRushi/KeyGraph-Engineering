@@ -11,23 +11,37 @@ CompiledPrompt = namedtuple("CompiledPrompt", ("keywords", "out_tokens", "raw_to
 
 
 def phrase_matches(cx, words):
-    rows = cx.execute("SELECT phrase,kind,target FROM aliases ORDER BY length(phrase) DESC, phrase")
+    spans = []
+    phrases = {}
+    for index in range(len(words)):
+        span = []
+        phrase = ""
+        for word in words[index:]:
+            phrase = f"{phrase} {word}" if phrase else word
+            if len(phrase) > db.MAX_ALIAS_CHARS:
+                break
+            span.append(phrase)
+            phrases[phrase] = None
+        spans.append(span)
+
     candidates = {}
-    for row in rows:
-        first = row["phrase"].split()[0]
-        candidates.setdefault(first, []).append(row)
+    query_terms = list(phrases)
+    # Batch primary-key lookups within SQLite's portable bind-parameter limit.
+    for offset in range(0, len(query_terms), 500):
+        batch = query_terms[offset:offset + 500]
+        placeholders = ",".join("?" for _ in batch)
+        rows = cx.execute(f"SELECT phrase,kind,target FROM aliases WHERE phrase IN ({placeholders})", batch)
+        candidates.update((row["phrase"], row) for row in rows)
 
     occupied = set()
     matches = []
-    for index, word in enumerate(words):
+    for index, span in enumerate(spans):
         if index in occupied:
             continue
-        for row in candidates.get(word, ()):
-            phrase = row["phrase"].split()
-            end = index + len(phrase)
-            if words[index:end] == phrase and not occupied.intersection(range(index, end)):
+        for length in range(len(span), 0, -1):
+            if row := candidates.get(span[length - 1]):
                 matches.append(row)
-                occupied.update(range(index, end))
+                occupied.update(range(index, index + length))
                 break
 
     remaining = {word for i, word in enumerate(words) if i not in occupied and len(word) >= 3}
