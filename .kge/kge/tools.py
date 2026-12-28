@@ -1,11 +1,13 @@
 """Shared YAML tool entry points for the CLI, hooks and MCP."""
 
+from contextlib import closing
 from functools import lru_cache
 import errno
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sqlite3
 import stat
 
 from . import db, distiller, recall, yaml_store
@@ -135,8 +137,33 @@ class Tools:
                 return _read_regular_file(resolved)
         return source
 
-    def kge_recall(self, prompt, max_tokens=recall.DEFAULT_BUDGET):
-        return recall.recall(self.store.load(), prompt, self.root, max_tokens)
+    def kge_recall(self, prompt, max_tokens=recall.DEFAULT_BUDGET, *, include_pins=True):
+        memory = self.store.load()
+        pins = {}
+        if include_pins and isinstance(prompt, str):
+            try:
+                pins = self._recall_pins(prompt)
+            except sqlite3.Error:
+                # Older or unavailable SQLite stores do not prevent explicit YAML recall.
+                pass
+        return recall.recall(memory, prompt, self.root, max_tokens, pins=pins)
+
+    def _recall_pins(self, prompt):
+        from . import compiler, graph
+
+        database = self.root / ".kge" / "memory.sqlite"
+        if not database.is_file() or database.is_symlink():
+            return {}
+        scope = db.branch(self.root)
+        with closing(db.connect(self.root)) as cx:
+            compiled = compiler.compile_prompt(cx, prompt, scope, record_hits=False)
+            keywords = [key for key in compiled.keywords if not key.startswith("hint:")][:recall.MAX_RESULTS]
+            return {
+                node.slug: {"where": node.where_ref, "ok": node.ok_note, "fail": node.fail_note,
+                            "out": node.out_tokens, "stale": node.stale, "shifted": node.status == "SHIFTED"}
+                for node in graph.activate(cx, self.root, keywords, scope=scope, read_only=True)
+                if not node.slug.startswith("hint:")
+            }
 
     def kge_get(self, keyword):
         if not isinstance(keyword, str):
@@ -164,7 +191,8 @@ class Tools:
                 sessions[sid] = session["delta"]
         return {"keyword": key, **node, "sessions": sessions}
 
-    def kge_compress_session(self, session_id, source_path_or_text, *, final_message="", last_turn=False):
+    def kge_compress_session(self, session_id, source_path_or_text, *, final_message="", last_turn=False,
+                             lock_timeout=None):
         if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", session_id):
             raise ValueError("Expected a session ID of up to 128 letters, digits or punctuation (._:-)")
         raw = self._read_source(source_path_or_text)
@@ -174,7 +202,7 @@ class Tools:
         if not keywords:
             return {"session_id": session_id, "keywords": 0}
 
-        with self.store.edit() as (hot, cold):
+        with self.store.edit(lock_timeout=lock_timeout) as (hot, cold):
             prior = hot["sessions"].get(session_id) or cold["sessions"].get(session_id)
             if prior is None:
                 hot["meta"]["turn_count"] += 1
@@ -192,8 +220,8 @@ class Tools:
                 for field in ("ok", "fail"):
                     node[field] = node[field] or previous.get(field, "")
                 if not node["where"]:
-                    node["where"] = previous.get("where", "")
-                    node["hash"] = previous.get("hash", "")
+                    for field in ("where", "hash", "line_hash", "window_hash"):
+                        node[field] = previous.get(field, "")
                 hot["keywords"][key] = node
             for phrase, key in aliases.items():
                 old = hot["aliases"].get(phrase) or cold["aliases"].get(phrase)
@@ -234,13 +262,13 @@ class Tools:
             hot["aliases"][phrase] = keyword
         return {"phrase": phrase, "keyword": keyword}
 
-    def hook(self, event, name):
+    def hook(self, event, name, *, lock_timeout=None):
         if not isinstance(event, dict) or event.get("hook_event_name", name) != name:
             raise ValueError("Unexpected hook payload")
         if name == "SessionStart":
             self.store.load()
         elif name == "UserPromptSubmit":
-            memory = self.kge_recall(event.get("prompt", ""))
+            memory = self.kge_recall(event.get("prompt", ""), include_pins=False)
             if memory != "{}":
                 return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": memory}}
         elif name == "Stop" and not event.get("stop_hook_active"):
@@ -248,7 +276,7 @@ class Tools:
             message = event.get("last_assistant_message") or ""
             if transcript or message:
                 self.kge_compress_session(event.get("session_id"), transcript or message,
-                                          final_message=message, last_turn=True)
+                                          final_message=message, last_turn=True, lock_timeout=lock_timeout)
         return {}
 
     def _hook_source(self, path):

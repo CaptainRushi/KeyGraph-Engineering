@@ -5,8 +5,10 @@ from hashlib import sha1
 from pathlib import PurePosixPath
 import re
 import stat
+import time
 
-from . import db, packer, yaml_store
+from . import db, graph, packer, yaml_store
+from .db import is_secret_path
 
 DEFAULT_BUDGET = 240
 MAX_BUDGET = 4096
@@ -14,35 +16,6 @@ MAX_RESULTS = 5
 TOKEN = re.compile(r"[\w]+(?:[-.:/][\w]+)*")
 WORD = re.compile(r"[^\W_]+")
 IGNORED = frozenset("a an and are for from how i in is it of on or the to use was with".split())
-SECRET_NAMES = frozenset({
-    ".env", ".netrc", ".npmrc", ".pypirc", "credentials", "credentials.json",
-    "id_dsa", "id_ecdsa",
-})
-SECRET_PREFIXES = (".env.", "id_rsa", "id_ed25519")
-SECRET_SUFFIXES = (
-    ".jsonl", ".sqlite", ".sqlite-wal", ".sqlite-shm",
-    ".pem", ".key", ".p12", ".pfx", ".keystore", ".kdbx",
-)
-KGE_INTERNAL = frozenset({"memory.yaml", "archive.yaml", "memory.lock", "hook.sock"})
-
-
-def is_secret_path(path):
-    relative = path if isinstance(path, PurePosixPath) else PurePosixPath(str(path).replace("\\", "/"))
-    if not relative.parts:
-        return False
-    if relative.parts[0] == ".git":
-        return True
-    name = relative.name.casefold()
-    if name in SECRET_NAMES or name.startswith(SECRET_PREFIXES):
-        return True
-    if relative.suffix.casefold() in SECRET_SUFFIXES or name.endswith((".sqlite-wal", ".sqlite-shm")):
-        return True
-    if relative.parts[0] == ".kge" and (
-        name.startswith("memory.sqlite") or name in KGE_INTERNAL or name.endswith(".tmp")
-    ):
-        return True
-    return False
-
 
 def normalize(text):
     return " ".join(TOKEN.findall(text.casefold()))
@@ -71,18 +44,28 @@ def file_path(root, where):
     return None
 
 
-def file_hash(root, where):
+def file_snapshot(root, where, *, lines_needed=False):
     path = file_path(root, where)
     if path is None:
-        return ""
+        return "", []
     digest = sha1(usedforsecurity=False)
+    contents = bytearray()
     try:
         with path.open("rb") as source:
             for chunk in iter(lambda: source.read(128 * 1024), b""):
                 digest.update(chunk)
+                if lines_needed:
+                    contents.extend(chunk)
+                    if len(contents) > graph.MAX_HASH_BYTES:
+                        contents.clear()
+                        lines_needed = False
     except OSError:
-        return ""
-    return digest.hexdigest()[:8]
+        return "", []
+    return digest.hexdigest()[:8], graph.normalized_lines(contents)
+
+
+def file_hash(root, where):
+    return file_snapshot(root, where)[0]
 
 
 def estimated_tokens(text):
@@ -116,8 +99,9 @@ def _match(memory, prompt):
 
     fuzzy = {}
     if len(exact) < 2:
-        words = set(WORD.findall(prompt.casefold())) - IGNORED
-        trigrams = _trigrams("-".join(WORD.findall(prompt.casefold())))
+        prompt_words = WORD.findall(prompt.casefold())
+        words = set(prompt_words) - IGNORED
+        trigrams = _trigrams("-".join(prompt_words))
         for mapping in (keywords, aliases):
             for key in mapping:
                 target = key if mapping is keywords else aliases[key]
@@ -130,6 +114,13 @@ def _match(memory, prompt):
                 if overlap or resemblance >= 0.65 and len(key_trigrams) >= 3:
                     score = overlap + overlap / max(1, len(parts)) + resemblance
                     fuzzy[target] = max(fuzzy.get(target, 0), score)
+        if len(words) >= 2 and not exact:
+            for key, node in keywords.items():
+                for field in ("ok", "fail"):
+                    note_words = set(WORD.findall(node.get(field, "").casefold())) - IGNORED
+                    overlap = len(words & note_words)
+                    if overlap >= 2 and overlap / len(words) >= 0.6:
+                        fuzzy[key] = max(fuzzy.get(key, 0), overlap + overlap / len(words))
 
     def rank(scores):
         return sorted(scores, key=lambda key: (-scores[key], -keywords[key].get("score", 0), key))
@@ -158,7 +149,7 @@ def _traverse(keywords, seeds):
     return found
 
 
-def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET):
+def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET, *, pins=None):
     if not isinstance(prompt, str):
         raise ValueError("Expected a text prompt")
     if type(max_tokens) is not int or not 1 <= max_tokens <= MAX_BUDGET:
@@ -168,6 +159,18 @@ def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET):
         return ""
     keywords, sessions = memory["keywords"], memory["sessions"]
     found = _traverse(keywords, _match(memory, prompt))
+    if pins:
+        pin_entries = {}
+        for key, node in pins.items():
+            while key in keywords or key in pin_entries:
+                key = "sqlite:" + key
+            pin_entries[key] = node
+        yaml_keep = min(len(found), 2)
+        pin_keep = max(0, MAX_RESULTS - yaml_keep)
+        pin_keys = tuple(pin_entries)
+        merged = (*pin_keys[:pin_keep], *found, *pin_keys[pin_keep:])
+        found = tuple(dict.fromkeys(merged))[:MAX_RESULTS]
+        keywords = keywords | pin_entries
     if not found:
         return empty
 
@@ -177,16 +180,29 @@ def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET):
     def fits():
         return estimated_tokens(yaml_store.dump(packet, compact=True)) <= max_tokens
 
+    anchored_files = {db.file_part(keywords[key]["where"]) for key in found
+                      if keywords[key].get("where") and keywords[key].get("window_hash")}
     for key in found:
         node = keywords[key]
         where = node.get("where", "")
         entry = {"where": packer.safe_path(where)} if where else {}
+        for status in ("stale", "shifted"):
+            if node.get(status):
+                entry[status] = True
         if where and node.get("hash"):
             filename = where.split(":", 1)[0]
             if filename not in hashes:
-                hashes[filename] = file_hash(root, where)
-            if hashes[filename] != node["hash"]:
+                hashes[filename] = file_snapshot(root, where, lines_needed=filename in anchored_files)
+            digest, lines = hashes[filename]
+            if digest != node["hash"]:
                 entry["stale"] = True
+                window = node.get("window_hash", "")
+                if lines and re.fullmatch(r"\d{1,2}:\d{1,2}:[0-9a-f]{16}", window):
+                    number = graph.line_number(where)
+                    moved = graph.locate(lines, number, node.get("line_hash", ""), window,
+                                         time.monotonic() + graph.LOOKUP_SECONDS)
+                    if moved and moved != number:
+                        entry = {"where": packer.safe_path(f"{filename}:{moved}"), "shifted": True}
         packet["keywords"][key] = entry
         if not fits():
             del packet["keywords"][key]

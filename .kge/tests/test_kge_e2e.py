@@ -338,7 +338,8 @@ class KGEEndToEnd(unittest.TestCase):
         self.assertEqual(messages[1]["protocolVersion"], "2025-11-25")
         self.assertEqual({tool["name"] for tool in messages[2]["tools"]}, {
             "kge_expand", "kge_expand_many", "kge_pin", "kge_link", "kge_learn_alias", "kge_session_close",
-            "kge_recall", "kge_get", "kge_compress_session", "kge_alias",
+            "kge_recall", "kge_get", "kge_compress_session", "kge_alias", "kge_graph_query",
+            "kge_work_save", "kge_work_resume", "kge_check_status",
         })
         self.assertEqual(messages[4]["structuredContent"]["ok_note"], "Verified")
         self.assertTrue(messages[9]["isError"])
@@ -351,6 +352,29 @@ class KGEEndToEnd(unittest.TestCase):
             hook = json.loads(self.run_script("cli.py", json.dumps(event), method))["hookSpecificOutput"]
             self.assertEqual(hook["hookEventName"], event_name)
             self.assertIn(expected, hook["additionalContext"])
+
+    def test_mcp_workflow_tools_stdio(self):
+        def request(number, method, params=None):
+            return {"jsonrpc": "2.0", "id": number, "method": method, "params": params or {}}
+
+        def call(number, name, **arguments):
+            return request(number, "tools/call", {"name": name, "arguments": arguments})
+
+        requests = [
+            request(1, "initialize", {"protocolVersion": "2025-11-25"}),
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            call(2, "kge_work_save", task="stdio", goal="Keep the task after the stdio server starts",
+                 next_step="Run the focused tests"),
+            call(3, "kge_work_resume", task="stdio"),
+            call(4, "kge_check_status", argv=["pytest"], task="stdio"),
+            call(5, "kge_graph_query", symbol="not_indexed"),
+        ]
+        lines = self.run_script("mcp_server.py", "\n".join(map(json.dumps, requests)) + "\n")
+        messages = {message["id"]: message["result"] for message in map(json.loads, lines.splitlines())}
+        self.assertEqual(messages[2]["structuredContent"]["status"], "open")
+        self.assertEqual(messages[3]["structuredContent"]["next_step"], "Run the focused tests")
+        self.assertEqual(messages[4]["structuredContent"]["status"], "missing")
+        self.assertEqual(messages[5]["structuredContent"]["status"], "missing")
 
     def test_parallel_writes_and_schema_settings(self):
         fresh_root = self.root / "parallel"

@@ -9,9 +9,9 @@ import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from kge import db, graph, packer, verifier
-else:
-    from . import db, graph, packer, verifier
+    __package__ = "kge"
+
+from . import db, graph, packer, verifier
 
 YAML_TOOLS = ("kge_recall", "kge_get", "kge_compress_session", "kge_link", "kge_alias")
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -48,6 +48,22 @@ TOOLS = {
                              ("session_id", "source_path_or_text")),
     "kge_alias": ("Map a prompt phrase to a YAML keyword.",
                   {"phrase": TEXT, "keyword": TEXT}, ("phrase", "keyword")),
+    "kge_graph_query": ("Trace callers, callees, impacted files, or tests in a local Graphify snapshot.",
+                        {"symbol": TEXT, "kind": {"enum": ["callers", "callees", "tests", "impact"]},
+                         "depth": {"type": "integer", "minimum": 1, "maximum": 6},
+                         "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, ("symbol",)),
+    "kge_work_save": ("Save or update progress, next action, blockers, and file anchors for a named task.",
+                      {"task": TEXT, "goal": TEXT, "next_step": TEXT, "session_id": TEXT,
+                       "progress": {"type": "array", "items": TEXT, "maxItems": 6},
+                       "blockers": {"type": "array", "items": TEXT, "maxItems": 6},
+                       "files": {"type": "array", "items": TEXT, "maxItems": 8},
+                       "status": {"enum": ["open", "done"]},
+                       "revision": {"type": "integer", "minimum": 1}}, ("task",)),
+    "kge_work_resume": ("Read a checkpoint and recheck captured file anchors and verification receipts.",
+                        {"task": TEXT}, ()),
+    "kge_check_status": ("Find the verification receipt for an exact check without running it.",
+                         {"argv": {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 128},
+                          "task": TEXT, "cwd": TEXT}, ("argv",)),
 }
 
 
@@ -81,10 +97,7 @@ def call_tool(cx, root, name, args):
         raise ValueError("Tool arguments do not match the input schema")
     if name in YAML_TOOLS and "weight" not in args:
         try:
-            if not __package__:
-                from kge import tools
-            else:
-                from . import tools
+            from . import tools
         except ModuleNotFoundError as error:
             if error.name == "yaml":
                 raise ValueError(
@@ -99,6 +112,19 @@ def call_tool(cx, root, name, args):
             db.maintain(connection, root)
             return result
     scope = db.branch(root)
+    if name in ("kge_work_save", "kge_work_resume"):
+        from . import work
+
+        action = work.save if name == "kge_work_save" else work.resume
+        return action(cx, Path(root).resolve(), **args)
+    if name == "kge_check_status":
+        from . import verification
+
+        return verification.status(cx, Path(root).resolve(), **args)
+    if name == "kge_graph_query":
+        from . import source_graph
+
+        return source_graph.query(cx, scope, **args)
     if name == "kge_expand":
         node = graph.expand(cx, root, args["slug"], scope)
         if "max_tokens" in args:

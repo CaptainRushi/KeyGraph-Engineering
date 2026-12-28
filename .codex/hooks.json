@@ -2,7 +2,7 @@
   "hooks": {
     "SessionStart": [
       {
-        "matcher": "startup|compact|clear",
+        "matcher": "startup|resume|compact|clear",
         "hooks": [
           {
             "type": "command",
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "kge=.kge/kge/cli.py; if [ ! -e .git ]; then root=$(git rev-parse --show-toplevel) || exit 1; kge=\"$root/$kge\"; fi; exec python3 -S \"$kge\" hook-pre-prompt",
+            "command": "kge=.kge/kge/cli.py; if [ ! -e .git ]; then root=$(git rev-parse --show-toplevel) || exit 1; kge=\"$root/$kge\"; fi; exec python3 \"$kge\" hook-pre-prompt",
             "timeout": 3
           }
         ]
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "kge=.kge/kge/cli.py; if [ ! -e .git ]; then root=$(git rev-parse --show-toplevel) || exit 1; kge=\"$root/$kge\"; fi; exec python3 -S \"$kge\" hook-stop",
+            "command": "kge=.kge/kge/cli.py; if [ ! -e .git ]; then root=$(git rev-parse --show-toplevel) || exit 1; kge=\"$root/$kge\"; fi; exec python3 \"$kge\" hook-stop",
             "timeout": 5
           }
         ]

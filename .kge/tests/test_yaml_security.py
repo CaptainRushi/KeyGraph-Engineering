@@ -114,7 +114,8 @@ class YamlSecurityTests(unittest.TestCase):
             ("Stop", "hook-stop"),
         ):
             cmd = hooks[event][0]["hooks"][0]["command"]
-            self.assertIn("python3 -S", cmd)
+            interpreter = "python3 -S " if event in ("SessionStart", "PostToolUse") else 'python3 "'
+            self.assertIn(interpreter, cmd)
             self.assertIn(expected, cmd)
 
         start = subprocess.run(
@@ -158,6 +159,58 @@ print(json.dumps({{"pin_err": pin["result"].get("isError", False),
         self.assertFalse(out["pin_err"])
         self.assertTrue(out["rec_err"])
         self.assertIn("PyYAML", out["rec_msg"])
+
+    def test_combined_hooks_recall_pins_and_session_memory_without_disabling_contracts(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        (self.root / ".gitignore").write_text(".kge/\n", encoding="utf-8")
+        self.client.kge_compress_session("prior", "Decision: Preserve integer cents at src/app.py:1")
+        self.client.kge_alias("penny drift", "src-app-py")
+        mcp_server.call_tool(None, self.root, "kge_pin", {
+            "slug": "rounding-policy", "ok_note": "Explicit SQLite decision", "where_ref": "src/app.py:1",
+        })
+
+        def run_hook(command, event, *options):
+            result = subprocess.run([sys.executable, str(CLI), command, "--root", str(self.root), *options],
+                                    input=json.dumps(event), text=True, capture_output=True, check=True)
+            return json.loads(result.stdout)
+
+        data = {"session_id": "combined", "turn_id": "one"}
+        prompt = {**data, "prompt": "penny drift #rounding-policy @only_files:src/**"}
+        response = run_hook("hook-pre-prompt", prompt)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Preserve integer cents", response)
+        self.assertIn("Explicit SQLite decision", response)
+        context = run_hook("hook-pre-prompt", prompt, "--token-cap", "35")
+        self.assertLessEqual(packer.est_tokens(context["hookSpecificOutput"]["additionalContext"]), 35)
+        recall = self.client.kge_recall("preserve integer cents #rounding-policy")
+        self.assertIn("Explicit SQLite decision", recall)
+        self.assertIn("Preserve integer cents", recall)
+
+        outside = self.root / "other.md"
+        outside.write_text("Outside allowed files\n")
+        stop = {**data, "last_assistant_message": "Decision: Accepted only on retry at src/app.py:1"}
+        self.assertEqual(run_hook("hook-stop", stop)["decision"], "block")
+        self.assertNotIn("combined", self.client.store.load()["sessions"])
+        outside.unlink()
+        self.assertEqual(run_hook("hook-stop", {**stop, "stop_hook_active": True}), {})
+        self.assertIn("combined", self.client.store.load()["sessions"])
+
+        (self.root / "src" / "app.py").write_text("# Header\n\nprint('ok')\n", encoding="utf-8")
+        packet = yaml.safe_load(self.client.kge_recall("penny drift"))
+        self.assertEqual(packet["keywords"]["src-app-py"]["where"], "src/app.py:3")
+        self.assertTrue(packet["keywords"]["src-app-py"]["shifted"])
+
+        # A Stop event with stop_hook_active=True outside a KGE-blocked retry must not be captured.
+        self.assertEqual(run_hook("hook-stop", {
+            "session_id": "foreign-retry", "turn_id": "foreign",
+            "last_assistant_message": "Decision: Should not be captured at src/app.py:1",
+            "stop_hook_active": True,
+        }), {})
+        self.assertNotIn("foreign-retry", self.client.store.load()["sessions"])
+
+        # Five SQLite pins must not crowd out matching YAML notes.
+        pins = {f"pin-{i}": {"ok": f"Pin {i}"} for i in range(recall.MAX_RESULTS)}
+        merged = yaml.safe_load(recall.recall(self.client.store.load(), "penny drift", self.root, pins=pins))
+        self.assertIn("src-app-py", merged["keywords"])
 
     def test_secret_regex_and_secret_file_hashes_blocked(self):
         samples = [
