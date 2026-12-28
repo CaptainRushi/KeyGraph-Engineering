@@ -48,7 +48,7 @@ def request(client, wire):
         return json.loads(response)
 
 
-def serve(root, idle, hooks, execute):
+def serve(root, idle, hooks, execute, *, retry_accepted=None):
     import sqlite3
 
     if not hasattr(socket, "AF_UNIX"):
@@ -97,6 +97,8 @@ def serve(root, idle, hooks, execute):
                                 raise ValueError("Unknown hook command")
                             result = execute(command, cap, window, time.monotonic(), event)
                         response = {"result": result}
+                        if retry_accepted is not None and retry_accepted():
+                            response["retry_accepted"] = True
                     except (ValueError, OSError, TypeError, sqlite3.Error) as error:
                         response = {"error": str(error)}
                     try:

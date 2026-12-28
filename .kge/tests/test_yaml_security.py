@@ -199,6 +199,19 @@ print(json.dumps({{"pin_err": pin["result"].get("isError", False),
         self.assertEqual(packet["keywords"]["src-app-py"]["where"], "src/app.py:3")
         self.assertTrue(packet["keywords"]["src-app-py"]["shifted"])
 
+        # A Stop event with stop_hook_active=True outside a KGE-blocked retry must not be captured.
+        self.assertEqual(run_hook("hook-stop", {
+            "session_id": "foreign-retry", "turn_id": "foreign",
+            "last_assistant_message": "Decision: Should not be captured at src/app.py:1",
+            "stop_hook_active": True,
+        }), {})
+        self.assertNotIn("foreign-retry", self.client.store.load()["sessions"])
+
+        # Five SQLite pins must not crowd out matching YAML notes.
+        pins = {f"pin-{i}": {"ok": f"Pin {i}"} for i in range(recall.MAX_RESULTS)}
+        merged = yaml.safe_load(recall.recall(self.client.store.load(), "penny drift", self.root, pins=pins))
+        self.assertIn("src-app-py", merged["keywords"])
+
     def test_secret_regex_and_secret_file_hashes_blocked(self):
         samples = [
             "Decision: Set access_token=supersecretvalue123",

@@ -165,7 +165,11 @@ def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET, *, pins=None):
             while key in keywords or key in pin_entries:
                 key = "sqlite:" + key
             pin_entries[key] = node
-        found = tuple(dict.fromkeys((*pin_entries, *found)))[:MAX_RESULTS]
+        yaml_keep = min(len(found), 2)
+        pin_keep = max(0, MAX_RESULTS - yaml_keep)
+        pin_keys = tuple(pin_entries)
+        merged = (*pin_keys[:pin_keep], *found, *pin_keys[pin_keep:])
+        found = tuple(dict.fromkeys(merged))[:MAX_RESULTS]
         keywords = keywords | pin_entries
     if not found:
         return empty

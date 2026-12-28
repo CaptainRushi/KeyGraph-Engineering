@@ -161,7 +161,7 @@ class Tools:
             return {
                 node.slug: {"where": node.where_ref, "ok": node.ok_note, "fail": node.fail_note,
                             "out": node.out_tokens, "stale": node.stale, "shifted": node.status == "SHIFTED"}
-                for node in graph.activate(cx, self.root, keywords, scope=scope)
+                for node in graph.activate(cx, self.root, keywords, scope=scope, read_only=True)
                 if not node.slug.startswith("hint:")
             }
 

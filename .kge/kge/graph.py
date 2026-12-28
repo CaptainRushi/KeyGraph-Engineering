@@ -152,7 +152,8 @@ def inherit(cx, slug, scope=""):
     return tuple(dict.fromkeys(token for row in rows for token in row["out_tokens"].split()))
 
 
-def hydrate(cx, row, root, activation=1.0, links=(), hashes=None, deadline=None, out_tokens=(), scope=""):
+def hydrate(cx, row, root, activation=1.0, links=(), hashes=None, deadline=None, out_tokens=(), scope="",
+            *, read_only=False):
     ref = row["where_ref"]
     path = db.file_part(ref)
     hashes = {} if hashes is None else hashes
@@ -176,13 +177,13 @@ def hydrate(cx, row, root, activation=1.0, links=(), hashes=None, deadline=None,
             ref = f"{path}:{moved}"
             status = "SHIFTED" if moved != number else "FRESH"
             stale = False
-            if not row["slug"].startswith("hint:"):
+            if not read_only and not row["slug"].startswith("hint:"):
                 cx.execute("UPDATE nodes SET where_ref=?,git_hash=? WHERE slug=? AND where_ref=? AND git_hash=?",
                            (ref, live, row["slug"], row["where_ref"], digest))
             digest = live
     elif live and number and not stale and not row["line_hash"]:
         line, window = line_hashes(normalized_lines(data), number - 1)
-        if line and not row["slug"].startswith("hint:"):
+        if line and not read_only and not row["slug"].startswith("hint:"):
             cx.execute("UPDATE nodes SET line_hash=?,window_hash=? WHERE slug=? AND where_ref=? AND git_hash=?",
                        (line, window, row["slug"], ref, digest))
     ok_note, fail_note = db.notes(row)
@@ -210,7 +211,7 @@ def expand(cx, root, keyword, scope=None, *, hashes=None):
                    deadline=time.monotonic() + LOOKUP_SECONDS, out_tokens=inherit(cx, slug, scope), scope=scope)
 
 
-def activate(cx, root, keywords, deadline=None, scope=None):
+def activate(cx, root, keywords, deadline=None, scope=None, *, read_only=False):
     if not keywords:
         return []
     scope = db.branch(root) if scope is None else scope
@@ -250,5 +251,5 @@ def activate(cx, root, keywords, deadline=None, scope=None):
                 if not visible_links:
                     visible_links = map(dict, neighbors(cx, slug, 0.60, scope))
             active.append(hydrate(cx, row, root, strength, visible_links, hashes,
-                                  deadline, inherit(cx, slug, scope), scope))
+                                  deadline, inherit(cx, slug, scope), scope, read_only=read_only))
     return sorted(active, key=lambda node: (-node.score * node.activation, node.slug))

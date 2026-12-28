@@ -3,7 +3,7 @@
 import sys
 
 
-def finish(command, root, event, result, cap, window):
+def finish(command, root, event, result, cap, window, *, retry_accepted=False):
     prompt = command == "hook-pre-prompt" and (root / ".kge" / "memory.yaml").is_file()
     capture = (command == "hook-stop" and not result and event.get("session_id")
                and (event.get("last_assistant_message") or event.get("transcript_path")))
@@ -19,8 +19,9 @@ def finish(command, root, event, result, cap, window):
     try:
         client = tools.for_root(root)
         if capture:
-            # A previous contract block sets stop_hook_active. An accepted retry can be recorded.
-            client.hook({**event, "stop_hook_active": False}, "Stop", lock_timeout=0.25)
+            # Override stop_hook_active only when KGE itself accepted a retried contract turn.
+            stop_event = {**event, "stop_hook_active": False} if retry_accepted else event
+            client.hook(stop_event, "Stop", lock_timeout=0.25)
         if prompt:
             response = result["hookSpecificOutput"]
             packet = response["additionalContext"]
@@ -28,7 +29,12 @@ def finish(command, root, event, result, cap, window):
             heading = packet + "\n[SESSION MEMORY]\n" if packet else "[SESSION MEMORY]\n"
             budget = min(recall.DEFAULT_BUDGET, cap - packer.est_tokens(heading))
             if budget > 0:
-                memory = client.kge_recall(event.get("prompt") or "", budget, include_pins=False)
+                prompt_text = event.get("prompt") or ""
+                memory = client.kge_recall(prompt_text, budget, include_pins=False)
+                overflow = packer.est_tokens(heading + memory) - cap if memory and memory != "{}" else 0
+                if overflow > 0 and budget - overflow > 0:
+                    budget -= overflow
+                    memory = client.kge_recall(prompt_text, budget, include_pins=False)
                 if memory and memory != "{}" and packer.est_tokens(heading + memory) <= cap:
                     response["additionalContext"] = heading + memory
     except (OSError, ValueError) as error:

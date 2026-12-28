@@ -332,11 +332,6 @@ class KGEEndToEnd(unittest.TestCase):
             call(7, "kge_learn_alias", phrase="refresh credentials", kind="kw", target="#auth:refresh"),
             call(8, "kge_session_close", session_id="smoke", anchors=["#auth:refresh"], delta="Verified alias"),
             call(9, "kge_pin", slug="wrong", where_ref="../outside.py"),
-            call(10, "kge_work_save", task="stdio", goal="Keep the task after the stdio server starts",
-                 next_step="Run the focused tests"),
-            call(11, "kge_work_resume", task="stdio"),
-            call(12, "kge_check_status", argv=["pytest"], task="stdio"),
-            call(13, "kge_graph_query", symbol="not_indexed"),
         ]
         lines = self.run_script("mcp_server.py", "\n".join(map(json.dumps, requests)) + "\n")
         messages = {message["id"]: message["result"] for message in map(json.loads, lines.splitlines())}
@@ -348,10 +343,6 @@ class KGEEndToEnd(unittest.TestCase):
         })
         self.assertEqual(messages[4]["structuredContent"]["ok_note"], "Verified")
         self.assertTrue(messages[9]["isError"])
-        self.assertEqual(messages[10]["structuredContent"]["status"], "open")
-        self.assertEqual(messages[11]["structuredContent"]["next_step"], "Run the focused tests")
-        self.assertEqual(messages[12]["structuredContent"]["status"], "missing")
-        self.assertEqual(messages[13]["structuredContent"]["status"], "missing")
         for method, event_name, expected in [
             ("hook-session-start", "SessionStart", "[LAST] Verified alias"),
             ("hook-pre-prompt", "UserPromptSubmit", "[OUT] @keep_tests"),
@@ -361,6 +352,29 @@ class KGEEndToEnd(unittest.TestCase):
             hook = json.loads(self.run_script("cli.py", json.dumps(event), method))["hookSpecificOutput"]
             self.assertEqual(hook["hookEventName"], event_name)
             self.assertIn(expected, hook["additionalContext"])
+
+    def test_mcp_workflow_tools_stdio(self):
+        def request(number, method, params=None):
+            return {"jsonrpc": "2.0", "id": number, "method": method, "params": params or {}}
+
+        def call(number, name, **arguments):
+            return request(number, "tools/call", {"name": name, "arguments": arguments})
+
+        requests = [
+            request(1, "initialize", {"protocolVersion": "2025-11-25"}),
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            call(2, "kge_work_save", task="stdio", goal="Keep the task after the stdio server starts",
+                 next_step="Run the focused tests"),
+            call(3, "kge_work_resume", task="stdio"),
+            call(4, "kge_check_status", argv=["pytest"], task="stdio"),
+            call(5, "kge_graph_query", symbol="not_indexed"),
+        ]
+        lines = self.run_script("mcp_server.py", "\n".join(map(json.dumps, requests)) + "\n")
+        messages = {message["id"]: message["result"] for message in map(json.loads, lines.splitlines())}
+        self.assertEqual(messages[2]["structuredContent"]["status"], "open")
+        self.assertEqual(messages[3]["structuredContent"]["next_step"], "Run the focused tests")
+        self.assertEqual(messages[4]["structuredContent"]["status"], "missing")
+        self.assertEqual(messages[5]["structuredContent"]["status"], "missing")
 
     def test_parallel_writes_and_schema_settings(self):
         fresh_root = self.root / "parallel"

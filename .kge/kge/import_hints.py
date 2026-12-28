@@ -76,8 +76,12 @@ def edges_from(entries, symbols, root):
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        src = symbols.get(str(entry.get("source")))
-        dst = symbols.get(str(entry.get("target")))
+        raw_src = entry.get("source")
+        raw_dst = entry.get("target")
+        if type(raw_src) not in (str, int) or type(raw_dst) not in (str, int):
+            continue
+        src = symbols.get(str(raw_src))
+        dst = symbols.get(str(raw_dst))
         if src is None or dst is None or src == dst:
             continue
         rel = entry.get("relation", "depends_on")
@@ -103,12 +107,15 @@ def edges_from(entries, symbols, root):
 def anchor_hashes(root, symbols):
     # Group reads by path and only retain one source file in memory.
     hashes = {}
+    line_paths = {db.file_part(node.ref) for node in symbols if node.ref and graph.line_number(node.ref)}
     previous = ""
     for node in sorted((node for node in symbols if node.ref), key=lambda node: db.file_part(node.ref)):
         path = db.file_part(node.ref)
         if previous != path:
-            digest, content = graph.read_blob(root, path, time.monotonic() + graph.LOOKUP_SECONDS)
-            lines = graph.normalized_lines(content) if digest else []
+            needs_lines = path in line_paths
+            digest, content = graph.read_blob(root, path, time.monotonic() + graph.LOOKUP_SECONDS,
+                                              content_needed=needs_lines)
+            lines = graph.normalized_lines(content) if digest and needs_lines else []
             previous = path
         line, window = graph.line_hashes(lines, graph.line_number(node.ref) - 1)
         hashes[node.slug] = digest, line, window

@@ -154,3 +154,28 @@ class WorkTests(unittest.TestCase):
                 if line.startswith("INSERT INTO \"check_receipts\""):
                     for raw in ("test_calc", "test_mutation", "Traceback", "AssertionError"):
                         self.assertNotIn(raw, line)
+
+    def test_open_checkpoint_receipts_survive_ad_hoc_eviction(self):
+        self.run_cli("work-save", "invoice", payload={"goal": "Keep open task receipt"})
+        argv = [sys.executable, "-m", "unittest", "test_calc"]
+        self.run_cli("verify", "--task", "invoice", "--", *argv)
+        with closing(db.connect(self.root)) as cx, db.write(cx):
+            scope = db.work_scope(self.root)
+            for idx in range(55):
+                cx.execute(
+                    "INSERT INTO check_receipts VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (scope, "", f"adhoc-{idx}", "tests", "pytest", "passed", "snap", 0, float(10000 + idx), ""),
+                )
+        # Trigger eviction through a real verify invocation.
+        self.run_cli("verify", "--", *argv)
+        with closing(db.connect(self.root)) as cx:
+            scope = db.work_scope(self.root)
+            open_count = cx.execute(
+                "SELECT count(*) FROM check_receipts WHERE scope=? AND task='invoice'", (scope,)
+            ).fetchone()[0]
+            adhoc_count = cx.execute(
+                "SELECT count(*) FROM check_receipts WHERE scope=? AND task=''", (scope,)
+            ).fetchone()[0]
+        self.assertEqual(open_count, 1)
+        self.assertLessEqual(adhoc_count, 50)
+

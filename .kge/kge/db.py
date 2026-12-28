@@ -30,6 +30,7 @@ SECRET_SUFFIXES = (
     ".pem", ".key", ".p12", ".pfx", ".keystore", ".kdbx",
 )
 KGE_INTERNAL = frozenset({"memory.yaml", "archive.yaml", "memory.lock", "hook.sock"})
+TEST_PATH = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_|[._](?:test|spec)\.[^.]+$")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes (
     slug TEXT PRIMARY KEY, parent TEXT REFERENCES nodes(slug) ON DELETE SET NULL,

@@ -368,6 +368,42 @@ class UpgradeTests(unittest.TestCase):
             import_hints.import_graphify(self.cx, bad, self.root, source_id="main")
         self.assertEqual(self.cx.execute("SELECT count(*) FROM graphify_edges").fetchone()[0], 601)
 
+    def test_graphify_edge_cases_and_read_only_activation(self):
+        self.write("src/tax.ts", "export const calculateTax = () => 8;\n")
+        self.write("src/tax.test.ts", "export function checkTax() { return calculateTax(); }\n")
+        self.write("tax_test.go", "package tax\nfunc TestCalculateTax() {}\n")
+        self.write("src/a.py", "def noop(): pass\n")
+        export = self.write("edge_cases.json", json.dumps({
+            "nodes": [
+                {"id": "target", "label": "calculate_tax", "source_file": "src/tax.ts", "source_location": "L1"},
+                {"id": "vitest", "label": "checkTax", "source_file": "src/tax.test.ts", "source_location": "L1"},
+                {"id": "gotest", "label": "TestCalculateTax", "source_file": "tax_test.go", "source_location": "L2"},
+                {"id": "None", "label": "NullObj", "source_file": "src/a.py"},
+                {"id": "punct", "label": "???", "source_file": "src/a.py"},
+            ],
+            "links": [
+                {"source": "vitest", "target": "target", "relation": "calls"},
+                {"source": "gotest", "target": "target", "relation": "calls"},
+                {"target": "target", "relation": "calls"},
+            ],
+        }))
+        counts = import_hints.import_graphify(self.cx, export, self.root, source_id="edges")
+        self.assertEqual((counts["nodes"], counts["edges"]), (5, 2))
+        tests = mcp_server.call_tool(self.cx, self.root, "kge_graph_query", {
+            "symbol": "calculate_tax", "kind": "tests", "depth": 2,
+        })
+        self.assertEqual({row["label"] for row in tests["related"]}, {"checkTax", "TestCalculateTax"})
+        missing = mcp_server.call_tool(self.cx, self.root, "kge_graph_query", {"symbol": "src/a.py::!!!"})
+        self.assertEqual(missing["status"], "missing")
+
+        # Verify read_only=True does not backfill line_hash/window_hash or relocate shifted pins.
+        self.pin("ro-pin", where_ref="src/tax.ts:1", ok_note="Read-only test")
+        self.cx.execute("UPDATE nodes SET line_hash='',window_hash='' WHERE slug='ro-pin'")
+        activated = graph.activate(self.cx, self.root, ["ro-pin"], read_only=True)
+        self.assertEqual(len(activated), 1)
+        row = self.cx.execute("SELECT line_hash,window_hash FROM nodes WHERE slug='ro-pin'").fetchone()
+        self.assertEqual((row["line_hash"], row["window_hash"]), ("", ""))
+
     @unittest.skipUnless(hasattr(daemon.socket, "AF_UNIX"), "requires Unix sockets")
     def test_daemon_receives_real_hook_requests_and_falls_back(self):
         shutil.copytree(PACKAGE_DIR / "kge", self.root / ".kge" / "kge",

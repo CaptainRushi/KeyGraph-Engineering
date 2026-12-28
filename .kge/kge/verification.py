@@ -14,6 +14,7 @@ from . import db, verifier
 
 OUTPUT_TAIL = 32 * 1024
 RECEIPT_LIMIT = 50
+OPEN_RECEIPT_LIMIT = 12
 MARKER = "KGE_VERIFY_RESULT="
 
 
@@ -88,7 +89,7 @@ def stream_check(argv, directory):
                     destination = None
             tail = (tail + chunk)[-OUTPUT_TAIL:]
         code = runner.wait()
-    return code, tail.decode("utf-8", errors="replace")
+    return code, tail.decode("utf-8", errors="replace"), destination is not None
 
 
 def verify(root, argv, kind, *, task=None, cwd=None):
@@ -103,7 +104,7 @@ def verify(root, argv, kind, *, task=None, cwd=None):
             if cx.execute("SELECT 1 FROM work_checkpoints WHERE scope=? AND task=?", (scope, name)).fetchone() is None:
                 raise ValueError(f"No work checkpoint named {name} on this branch")
     before = verifier.worktree_fingerprint(root)
-    code, output = stream_check(argv, directory)
+    code, output, stdout_open = stream_check(argv, directory)
     finished = time.time()
     after = verifier.worktree_fingerprint(root) if before else None
     unchanged = bool(before and after == before and db.work_scope(root) == scope)
@@ -131,11 +132,30 @@ def verify(root, argv, kind, *, task=None, cwd=None):
             WHERE excluded.finished>=check_receipts.finished
         """, (scope, name, key, kind, runner_label(argv), result, before if unchanged else "", code, finished,
               reason))
+        # Evict ad-hoc and closed-task receipts globally while keeping bounded evidence per open checkpoint.
         cx.execute("""
             DELETE FROM check_receipts WHERE (scope,task,invocation) IN (
-                SELECT scope,task,invocation FROM check_receipts
-                ORDER BY finished DESC,scope,task,invocation LIMIT -1 OFFSET ?
+                SELECT r.scope,r.task,r.invocation FROM check_receipts r
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM work_checkpoints w
+                    WHERE w.scope=r.scope AND w.task=r.task AND w.status='open'
+                )
+                ORDER BY r.finished DESC,r.scope,r.task,r.invocation LIMIT -1 OFFSET ?
             )
         """, (RECEIPT_LIMIT,))
-    print("\n" + MARKER + result, flush=True)
+        cx.execute("""
+            DELETE FROM check_receipts WHERE (scope,task,invocation) IN (
+                SELECT scope,task,invocation FROM (
+                    SELECT r.scope,r.task,r.invocation,
+                           row_number() OVER (PARTITION BY r.scope,r.task ORDER BY r.finished DESC,r.invocation) AS rank
+                    FROM check_receipts r
+                    JOIN work_checkpoints w ON w.scope=r.scope AND w.task=r.task AND w.status='open'
+                ) WHERE rank>?
+            )
+        """, (OPEN_RECEIPT_LIMIT,))
+    if stdout_open:
+        try:
+            print("\n" + MARKER + result, flush=True)
+        except BrokenPipeError:
+            pass
     return code if code >= 0 else 128 - code

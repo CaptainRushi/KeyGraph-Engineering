@@ -33,7 +33,10 @@ if (__name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("ho
                         raise ValueError("Invalid daemon response")
                     from . import hook_memory
 
-                    _result = hook_memory.finish(sys.argv[1], _root, _event, _answer["result"], 280, None)
+                    _result = hook_memory.finish(
+                        sys.argv[1], _root, _event, _answer["result"], 280, None,
+                        retry_accepted=bool(_answer.get("retry_accepted")),
+                    )
                     print(json.dumps(_result, ensure_ascii=False))
                     raise SystemExit(0)
             except (OSError, ValueError, TypeError):
@@ -49,7 +52,7 @@ import sqlite3
 from . import db, graph, packer, verifier
 
 PATCH_PATH = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
-TEST_PATH = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_|[._](?:test|spec)\.[^.]+$")
+TEST_PATH = db.TEST_PATH
 CHECK_STATUS = "KGE_CHECK_EXIT="
 PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 HOOKS = ("hook-session-start", "hook-pre-prompt", "hook-post-tool", "hook-stop")
@@ -476,7 +479,7 @@ def has_current_receipt(cx, root, event, args, snapshot):
         return False
 
 
-def stop(cx, root, event):
+def stop(cx, root, event, *, accepted=None):
     key = state_key(event)
     pending = db.get_meta(cx, key)
     if not same_turn(pending, event):
@@ -509,6 +512,8 @@ def stop(cx, root, event):
             state["retries"] += 1
             db.set_meta(cx, key, state)
             return {"decision": "block", "reason": " ".join(errors)}
+        if accepted is not None and not errors and state["retries"] > 0:
+            accepted.append(True)
         verifier.checkpoint(cx, root, key.removeprefix("pending:"), state, errors)
         cx.execute("DELETE FROM meta WHERE key=?", (key,))
         if errors:
@@ -728,11 +733,14 @@ def daemon_main(root, idle):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, shutdown)
+    accepted = []
     try:
         with closing(db.connect(root)) as cx:
-            daemon.serve(root, idle, HOOKS,
-                         lambda command, cap, window, start, event: execute(command, root, cap, window, start,
-                                                                            event, connection=cx))
+            def handle(command, cap, window, start, event):
+                accepted.clear()
+                return execute(command, root, cap, window, start, event, connection=cx, accepted=accepted)
+
+            daemon.serve(root, idle, HOOKS, handle, retry_accepted=lambda: bool(accepted))
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, sqlite3.Error) as error:
@@ -741,7 +749,7 @@ def daemon_main(root, idle):
     return 0
 
 
-def execute(command, root, cap, window, start, event, *, connection=None):
+def execute(command, root, cap, window, start, event, *, connection=None, accepted=None):
     if not isinstance(event, dict):
         raise ValueError("Expected a JSON object")
     if command == "hook-post-tool":
@@ -756,7 +764,7 @@ def execute(command, root, cap, window, start, event, *, connection=None):
         elif command == "hook-post-tool":
             result = post_tool(cx, root, event, edits, checks)
         elif command == "hook-stop":
-            result = stop(cx, root, event)
+            result = stop(cx, root, event, accepted=accepted)
         elif command == "cochange":
             import subprocess
             from . import cochange
@@ -774,11 +782,13 @@ def execute(command, root, cap, window, start, event, *, connection=None):
 def run(command, root, cap, window, start):
     from . import hook_memory
 
+    accepted = []
     try:
         event = ({} if command in ("stats", "cochange") else json.loads(_fast_payload)
                  if _fast_payload is not None else json.load(sys.stdin))
-        result = execute(command, root, cap, window, start, event)
-        result = hook_memory.finish(command, root, event, result, cap, window)
+        result = execute(command, root, cap, window, start, event, accepted=accepted)
+        result = hook_memory.finish(command, root, event, result, cap, window,
+                                    retry_accepted=bool(accepted))
     except (OSError, ValueError, sqlite3.Error) as error:
         print(f"KGE: {error}", file=sys.stderr)
         return 1
