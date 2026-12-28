@@ -2,11 +2,10 @@
   "hooks": {
     "SessionStart": [
       {
-        "matcher": "startup|compact|clear",
         "hooks": [
           {
             "type": "command",
-            "command": "kge=.kge/kge/cli.py; if [ ! -e .git ]; then root=$(git rev-parse --show-toplevel) || exit 1; kge=\"$root/$kge\"; fi; exec python3 -S \"$kge\" hook-session-start",
+            "command": "kge=.kge/kge/cli.py; if [ ! -e .git ]; then root=$(git rev-parse --show-toplevel) || exit 1; kge=\"$root/$kge\"; fi; exec python3 \"$kge\" hook-yaml SessionStart",
             "timeout": 3
           }
         ]
@@ -17,19 +16,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "kge=.kge/kge/cli.py; if [ ! -e .git ]; then root=$(git rev-parse --show-toplevel) || exit 1; kge=\"$root/$kge\"; fi; exec python3 -S \"$kge\" hook-pre-prompt",
+            "command": "kge=.kge/kge/cli.py; if [ ! -e .git ]; then root=$(git rev-parse --show-toplevel) || exit 1; kge=\"$root/$kge\"; fi; exec python3 \"$kge\" hook-yaml UserPromptSubmit",
             "timeout": 3
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "kge=.kge/kge/cli.py; if [ ! -e .git ]; then root=$(git rev-parse --show-toplevel) || exit 1; kge=\"$root/$kge\"; fi; exec python3 -S \"$kge\" hook-post-tool",
-            "timeout": 5
           }
         ]
       }
@@ -39,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "kge=.kge/kge/cli.py; if [ ! -e .git ]; then root=$(git rev-parse --show-toplevel) || exit 1; kge=\"$root/$kge\"; fi; exec python3 -S \"$kge\" hook-stop",
+            "command": "kge=.kge/kge/cli.py; if [ ! -e .git ]; then root=$(git rev-parse --show-toplevel) || exit 1; kge=\"$root/$kge\"; fi; exec python3 \"$kge\" hook-yaml Stop",
             "timeout": 5
           }
         ]

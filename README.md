@@ -1,21 +1,36 @@
 # Keyword Engineering
 
-KGE v2 is a local memory harness for Codex CLI. It recalls past decisions and failures, retrieves a bounded graph context, checks output contracts, and checkpoints compact turn outcomes in SQLite. Git history provides file coupling, and normalized line windows keep pins useful as code moves.
+KGE recalls repository decisions, failed approaches, output rules, and file anchors from a local YAML graph. The same CLI and stdio MCP tools work across coding agents.
 
-## Run with Codex
+## Setup
 
-Requirements are Python 3.10+, Git, SQLite with FTS5 trigram support, and a Codex CLI with project hooks. Start Codex at the repository root and trust the project. Use `/hooks` to review and trust the four commands, then `/mcp` to confirm that `kge` is available.
-
-Use `kge_pin` to record a keyword and its `path:line`, optionally under a parent. Choose `invariant` for lasting constraints, `decision` for durable reasoning, and `dead_end` for rejected approaches. Automatic edits use short-lived `file_log` records. A pin can set `scope` to a Git branch, with `*` for shared memory. Connect keywords with `kge_link` and teach phrases with `kge_learn_alias`. Use `kge_expand` for details or `kge_expand_many` to combine several pins under one `max_tokens` budget. You can name a keyword or rule directly in a prompt, such as `#auth:refresh-race @keep_tests`.
+Use Python 3.10+, Git, and PyYAML. Install the dependency in the Python environment your client uses.
 
 ```sh
-python3 .kge/kge/cli.py stats
-python3 .kge/kge/cli.py cochange
-python3 -m unittest discover -s .kge/tests -v
-python3 .kge/tests/benchmark_kge.py
+python3 -m pip install -r .kge/requirements.txt
 ```
 
-## Turn lifecycle
+Start Codex from the checkout and trust the project. Review the three commands in `/hooks` and confirm the `kge` server in `/mcp`. The prompt hook injects a YAML slice capped at 240 estimated tokens. The stop hook distills visible turn facts from the local transcript when available.
+
+For Claude Code, Gemini CLI, Cursor, VS Code, or another stdio MCP client, register a server named `kge` with command `python3` and arguments `/absolute/path/to/checkout/.kge/kge/mcp_server.py`. Use the client’s MCP config format. The server finds the checkout from the script path. A different checkout can be selected with `--root /absolute/path/to/checkout`. Agents without MCP can use the shared CLI.
+
+```sh
+git log -10 -p | python3 .kge/kge/cli.py kge_compress_session git-history -
+python3 .kge/kge/cli.py kge_recall "context packing" --max-tokens 240
+python3 .kge/kge/cli.py kge_get upgrade-kge-context-packing-and-repository-memory
+python3 .kge/kge/cli.py kge_alias "memory packing" upgrade-kge-context-packing-and-repository-memory
+python3 -m unittest discover -s .kge/tests -v
+```
+
+For a plain-text source, use visible lines such as `Decision: Preserve indexed aliases in .kge/kge/compiler.py:1`, `Failure: Short error signature`, and `Out: @keep_tests`. The compressor also accepts Codex and Claude JSONL and Git commit patches. Each keyword can link to session deltas and to other keywords using `causes`, `fixes`, `depends_on`, `part_of`, or `breaks`.
+
+Recall reads the hot YAML dictionary and hashes up to five referenced worktree files. It marks changed or missing hashed files with `stale: true`. Above 400 keywords, entries scoring below 0.30 move to the cold archive. Use `kge_get` to retrieve a cold keyword explicitly. Both YAML files are local and ignored by Git.
+
+## SQLite commands
+
+The existing SQLite store supports `kge_pin`, `kge_expand`, `kge_expand_many`, `kge_learn_alias`, and `kge_session_close`. Pass `weight` to `kge_link` to link SQLite pins. The CLI still supports `stats`, `cochange`, `daemon`, `check`, and `import-graphify`. To use SQLite hooks for contract verification, register the corresponding CLI commands `hook-session-start`, `hook-pre-prompt`, `hook-post-tool`, and `hook-stop` as the lifecycle hooks. The checked-in configuration selects YAML hooks.
+
+## SQLite hook lifecycle
 
 - **SessionStart** restores the anchor index and latest visible delta. Compaction and clear reset session recall.
 - **UserPromptSubmit** matches aliases, code references, and normalized error signatures. It follows links of weight 0.65 or higher for two hops. A stable index precedes new content, and unchanged live memories can use a short confirmation. A character-class estimator caps routine packets at 56 estimated tokens and expands risky turns up to 280 by default. Set `--token-cap` and `--context-window` to override the cap and apply the 15% ceiling.

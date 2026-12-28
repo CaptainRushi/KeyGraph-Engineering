@@ -10,7 +10,8 @@ if not __package__:
     __package__ = "kge"
 
 _fast_payload = None
-if __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("hook-"):
+if (__name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("hook-")
+        and sys.argv[1] != "hook-yaml"):
     _root = Path(__file__).resolve().parents[2]
     if (_root / ".kge" / "hook.sock").is_socket():
         from . import daemon
@@ -474,6 +475,8 @@ def stats(cx, root):
 
 def main():
     start = time.monotonic()
+    if len(sys.argv) > 1 and (sys.argv[1].startswith("kge_") or sys.argv[1] == "hook-yaml"):
+        return yaml_main()
     if sys.argv[1:3] == ["check", "--"]:
         import subprocess
 
@@ -522,6 +525,53 @@ def main():
     if args.source is not None:
         parser.error("Only import-graphify accepts a source path")
     return run(args.command, root, args.token_cap, args.context_window, start)
+
+
+def yaml_main():
+    import argparse
+    from . import recall, tools
+
+    commands = argparse.ArgumentParser(description="KGE YAML memory tools")
+    subcommands = commands.add_subparsers(dest="command", required=True)
+    for command in (*tools.YAML_TOOLS, "hook-yaml"):
+        parser = subcommands.add_parser(command)
+        parser.add_argument("--root", type=Path, default=db.ROOT)
+        if command == "kge_recall":
+            parser.add_argument("prompt")
+            parser.add_argument("--max-tokens", type=int, default=recall.DEFAULT_BUDGET)
+        elif command == "kge_get":
+            parser.add_argument("keyword")
+        elif command == "kge_compress_session":
+            parser.add_argument("session_id")
+            parser.add_argument("source_path_or_text", help="File path, literal text, or - for stdin")
+        elif command == "kge_link":
+            parser.add_argument("src")
+            parser.add_argument("dst")
+            parser.add_argument("rel", choices=db.RELATIONS)
+        elif command == "kge_alias":
+            parser.add_argument("phrase")
+            parser.add_argument("keyword")
+        else:
+            parser.add_argument("event", choices=("SessionStart", "UserPromptSubmit", "Stop"))
+    options = vars(commands.parse_args())
+    root = options.pop("root")
+    command = options.pop("command")
+    client = tools.for_root(root.resolve())
+    try:
+        if command == "hook-yaml":
+            result = client.hook(json.load(sys.stdin), options["event"])
+        else:
+            if options.get("source_path_or_text") == "-":
+                options["source_path_or_text"] = sys.stdin.read()
+            result = getattr(client, command)(**options)
+    except (OSError, ValueError) as error:
+        if command != "hook-yaml":
+            print(f"KGE: {error}", file=sys.stderr)
+            return 1
+        print("KGE YAML hook could not process the event", file=sys.stderr)
+        result = {}
+    print(result.rstrip() if isinstance(result, str) else json.dumps(result, ensure_ascii=False))
+    return 0
 
 
 def daemon_main(root, idle):
