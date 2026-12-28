@@ -2,3 +2,7 @@
 .kge/memory.sqlite-*
 .kge/hook.sock
 __pycache__/
+.kge/memory.yaml
+.kge/archive.yaml
+.kge/memory.lock
+.kge/*.yaml.tmp

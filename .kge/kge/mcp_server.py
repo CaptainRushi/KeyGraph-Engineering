@@ -13,6 +13,7 @@ if not __package__:
 else:
     from . import db, graph, packer, verifier
 
+YAML_TOOLS = ("kge_recall", "kge_get", "kge_compress_session", "kge_link", "kge_alias")
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TEXT = {"type": "string"}
 UNIT = {"type": "number", "minimum": 0, "maximum": 1}
@@ -29,15 +30,24 @@ TOOLS = {
                  "ok_note": TEXT, "fail_note": TEXT, "out_tokens": {"anyOf": [
                      TEXT, {"type": "array", "items": TEXT}
                  ]}, "score": UNIT, "kind": {"enum": db.KINDS}, "scope": TEXT}, ("slug",)),
-    "kge_link": ("Store a weighted, directed relationship between two keywords.",
+    "kge_link": ("Link two YAML keywords. Supply weight to link legacy SQLite pins.",
                  {"src": TEXT, "dst": TEXT, "rel": {"enum": db.RELATIONS}, "weight": UNIT},
-                 ("src", "dst", "rel", "weight")),
+                 ("src", "dst", "rel")),
     "kge_learn_alias": ("Map recurring user phrasing to a keyword or output directive.",
                         {"phrase": TEXT, "kind": {"enum": ("kw", "out")}, "target": TEXT},
                         ("phrase", "kind", "target")),
     "kge_session_close": ("Save a compact session decision and decay untouched nodes.",
                           {"session_id": TEXT, "anchors": {"type": "array", "items": TEXT, "maxItems": 8},
                            "delta": TEXT}, ("session_id", "anchors", "delta")),
+    "kge_recall": ("Recall a bounded YAML slice using only indexed keywords and graph links.",
+                   {"prompt": TEXT, "max_tokens": {"type": "integer", "minimum": 1, "maximum": 4096}},
+                   ("prompt",)),
+    "kge_get": ("Read one YAML keyword and its linked session deltas.", {"keyword": TEXT}, ("keyword",)),
+    "kge_compress_session": ("Distill a coding transcript, Git patch, or fact log into YAML memory.",
+                             {"session_id": TEXT, "source_path_or_text": TEXT},
+                             ("session_id", "source_path_or_text")),
+    "kge_alias": ("Map a prompt phrase to a YAML keyword.",
+                  {"phrase": TEXT, "keyword": TEXT}, ("phrase", "keyword")),
 }
 
 
@@ -69,6 +79,25 @@ def call_tool(cx, root, name, args):
     _, properties, required = TOOLS[name]
     if not isinstance(args, dict) or not set(required) <= args.keys() <= properties.keys():
         raise ValueError("Tool arguments do not match the input schema")
+    if name in YAML_TOOLS and "weight" not in args:
+        try:
+            if not __package__:
+                from kge import tools
+            else:
+                from . import tools
+        except ModuleNotFoundError as error:
+            if error.name == "yaml":
+                raise ValueError(
+                    "PyYAML is required for YAML memory tools: python3 -m pip install -r .kge/requirements.txt"
+                ) from error
+            raise
+        value = getattr(tools.for_root(root), name)(**args)
+        return {"memory": value} if name == "kge_recall" else value
+    if cx is None:
+        with closing(db.connect(root)) as connection:
+            result = call_tool(connection, root, name, args)
+            db.maintain(connection, root)
+            return result
     scope = db.branch(root)
     if name == "kge_expand":
         node = graph.expand(cx, root, args["slug"], scope)
@@ -201,20 +230,18 @@ def main():
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--root", type=Path, default=root)
         root = parser.parse_args().root.resolve()
-    with closing(db.connect(root)) as cx:
-        for line in sys.stdin:
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+        except ValueError:
+            response = rpc_error(None, -32700, "Parse error")
+        else:
             try:
-                request = json.loads(line)
-            except ValueError:
-                response = rpc_error(None, -32700, "Parse error")
-            else:
-                try:
-                    response = dispatch(cx, root, request)
-                except (OSError, sqlite3.Error):
-                    response = rpc_error(request.get("id"), -32603, "KGE storage error")
-                db.maintain(cx, root)
-            if response is not None:
-                print(json.dumps(response, ensure_ascii=False), flush=True)
+                response = dispatch(None, root, request)
+            except (OSError, sqlite3.Error):
+                response = rpc_error(request.get("id"), -32603, "KGE storage error")
+        if response is not None:
+            print(json.dumps(response, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

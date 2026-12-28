@@ -1,0 +1,292 @@
+"""Shared YAML tool entry points for the CLI, hooks and MCP."""
+
+from functools import lru_cache
+import errno
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+
+from . import db, distiller, recall, yaml_store
+
+YAML_TOOLS = ("kge_recall", "kge_get", "kge_compress_session", "kge_link", "kge_alias")
+MAX_SOURCE_BYTES = 8 * 1024 * 1024
+TRANSCRIPT_PROBE_BYTES = 64 * 1024
+
+
+def _open_regular_fd(path, *, max_bytes=MAX_SOURCE_BYTES):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError(f"Refusing to follow symlink: {path.name}") from error
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected a regular file: {path.name}")
+        if info.st_size > max_bytes:
+            raise ValueError(f"Source file exceeds {max_bytes} byte limit")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_regular_file(path, *, max_bytes=MAX_SOURCE_BYTES):
+    fd = _open_regular_fd(path, max_bytes=max_bytes)
+    with os.fdopen(fd, "rb") as source:
+        raw = source.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"Source file exceeds {max_bytes} byte limit")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _has_symlink_below(base, target):
+    try:
+        rel = os.path.relpath(os.path.normpath(str(target)), str(base))
+    except ValueError:
+        return True
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return True
+    current = base
+    for part in Path(rel).parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def _transcript_matches_root(fd, root):
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunk = os.read(fd, TRANSCRIPT_PROBE_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in chunk.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        candidates = [record]
+        payload = record.get("payload")
+        if isinstance(payload, dict):
+            candidates.append(payload)
+        for obj in candidates:
+            for field in ("cwd", "project", "project_path", "working_directory"):
+                value = obj.get(field)
+                if isinstance(value, str) and value:
+                    candidate = Path(value)
+                    if candidate.is_absolute():
+                        try:
+                            if candidate.resolve().is_relative_to(root):
+                                return True
+                        except (OSError, RuntimeError, ValueError):
+                            continue
+    return False
+
+
+class Tools:
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self.store = yaml_store.Store(self.root / ".kge", root=self.root)
+
+    def _read_source(self, source):
+        if isinstance(source, Path):
+            if source.is_symlink():
+                raise ValueError("Refusing to follow symlink source path")
+            return _read_regular_file(source)
+        if not isinstance(source, str):
+            raise ValueError("Expected a source path or text")
+        if "\x00" in source:
+            raise ValueError("Invalid NUL byte in source")
+        if len(source.encode("utf-8", errors="replace")) > MAX_SOURCE_BYTES:
+            raise ValueError(f"Source text exceeds {MAX_SOURCE_BYTES} byte limit")
+        if "\n" not in source and "\r" not in source and 0 < len(source) < 1024:
+            raw_path = Path(source)
+            candidate = raw_path if raw_path.is_absolute() else self.root / source
+            try:
+                exists = os.path.lexists(candidate)
+            except (OSError, ValueError):
+                exists = False
+            if exists:
+                if candidate.is_dir() and not candidate.is_symlink():
+                    return source
+                if _has_symlink_below(self.root, candidate):
+                    try:
+                        resolved = candidate.resolve()
+                    except (OSError, RuntimeError) as error:
+                        raise ValueError("Invalid source path") from error
+                    if not resolved.is_relative_to(self.root):
+                        raise ValueError("Source path must stay inside the repository")
+                    raise ValueError("Refusing to follow symlink source path")
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(self.root):
+                    raise ValueError("Source path must stay inside the repository")
+                rel = PurePosixPath(resolved.relative_to(self.root).as_posix())
+                if recall.is_secret_path(rel):
+                    raise ValueError("Refusing to read secret or internal KGE file")
+                return _read_regular_file(resolved)
+        return source
+
+    def kge_recall(self, prompt, max_tokens=recall.DEFAULT_BUDGET):
+        return recall.recall(self.store.load(), prompt, self.root, max_tokens)
+
+    def kge_get(self, keyword):
+        if not isinstance(keyword, str):
+            raise ValueError("Expected a keyword")
+        hot = self.store.load()
+        cold = None
+        key = keyword.casefold().strip().removeprefix("#")
+        key = hot["aliases"].get(recall.normalize(key), key) if key not in hot["keywords"] else key
+        node = hot["keywords"].get(key)
+        if node is None:
+            cold = self.store.load(archive=True)
+            if key not in cold["keywords"]:
+                key = cold["aliases"].get(recall.normalize(key), key)
+            node = hot["keywords"].get(key) or cold["keywords"].get(key)
+        if node is None:
+            return {}
+        sessions = {}
+        for sid in node.get("sessions", ()):
+            session = hot["sessions"].get(sid)
+            if session is None:
+                if cold is None:
+                    cold = self.store.load(archive=True)
+                session = cold["sessions"].get(sid)
+            if session and session.get("delta"):
+                sessions[sid] = session["delta"]
+        return {"keyword": key, **node, "sessions": sessions}
+
+    def kge_compress_session(self, session_id, source_path_or_text, *, final_message="", last_turn=False):
+        if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", session_id):
+            raise ValueError("Expected a session ID of up to 128 letters, digits or punctuation (._:-)")
+        raw = self._read_source(source_path_or_text)
+        keywords, aliases, timestamp, delta = distiller.distill(
+            self.root, raw, final_message=final_message, last_turn=last_turn
+        )
+        if not keywords:
+            return {"session_id": session_id, "keywords": 0}
+
+        with self.store.edit() as (hot, cold):
+            prior = hot["sessions"].get(session_id) or cold["sessions"].get(session_id)
+            if prior is None:
+                hot["meta"]["turn_count"] += 1
+            for key, node in keywords.items():
+                previous = hot["keywords"].get(key) or cold["keywords"].get(key, {})
+                session_ids = previous.get("sessions", ())
+                node["sessions"] = list(dict.fromkeys([session_id, *session_ids]))
+                edges = node["links"]
+                node["links"] = previous.get("links", {}).copy()
+                for relationship, targets in edges.items():
+                    for target in targets:
+                        _edge(node, target, relationship)
+                node["out"] = list(dict.fromkeys([*node["out"], *previous.get("out", ())]))
+                node["score"] = max(node["score"], previous.get("score", 0))
+                for field in ("ok", "fail"):
+                    node[field] = node[field] or previous.get(field, "")
+                if not node["where"]:
+                    node["where"] = previous.get("where", "")
+                    node["hash"] = previous.get("hash", "")
+                hot["keywords"][key] = node
+            for phrase, key in aliases.items():
+                old = hot["aliases"].get(phrase) or cold["aliases"].get(phrase)
+                if old and old != key and (old in hot["keywords"] or old in cold["keywords"]):
+                    _edge(hot["keywords"][key], old, "part_of")
+                hot["aliases"].setdefault(phrase, old or key)
+            previous_keys = prior.get("kws", ()) if prior else ()
+            hot["sessions"][session_id] = {
+                "ts": prior.get("ts", timestamp) if prior else timestamp,
+                "kws": list(dict.fromkeys([*keywords, *previous_keys])),
+                "delta": delta,
+            }
+        return {"session_id": session_id, "keywords": len(keywords)}
+
+    def kge_link(self, src, dst, rel):
+        if rel not in db.RELATIONS:
+            raise ValueError("Unknown KeyGraph relationship")
+        src, dst = db.slug_id(src), db.slug_id(dst)
+        with self.store.edit() as (hot, cold):
+            origin = hot["keywords"].get(src) or cold["keywords"].get(src)
+            if origin is None or dst not in hot["keywords"] and dst not in cold["keywords"]:
+                raise ValueError("Both keywords must exist")
+            _edge(origin, dst, rel)
+        return {"linked": True}
+
+    def kge_alias(self, phrase, keyword):
+        if not isinstance(phrase, str) or len(phrase) > 120:
+            raise ValueError("Expected a phrase of up to 120 characters")
+        if not distiller._short(phrase, 120):
+            raise ValueError("Expected a visible phrase")
+        phrase = recall.normalize(phrase)
+        keyword = db.slug_id(keyword)
+        if not phrase:
+            raise ValueError("Expected a visible phrase")
+        with self.store.edit() as (hot, cold):
+            if keyword not in hot["keywords"] and keyword not in cold["keywords"]:
+                raise ValueError("Unknown keyword")
+            hot["aliases"][phrase] = keyword
+        return {"phrase": phrase, "keyword": keyword}
+
+    def hook(self, event, name):
+        if not isinstance(event, dict) or event.get("hook_event_name", name) != name:
+            raise ValueError("Unexpected hook payload")
+        if name == "SessionStart":
+            self.store.load()
+        elif name == "UserPromptSubmit":
+            memory = self.kge_recall(event.get("prompt", ""))
+            if memory != "{}":
+                return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": memory}}
+        elif name == "Stop" and not event.get("stop_hook_active"):
+            transcript = self._hook_source(event.get("transcript_path"))
+            message = event.get("last_assistant_message") or ""
+            if transcript or message:
+                self.kge_compress_session(event.get("session_id"), transcript or message,
+                                          final_message=message, last_turn=True)
+        return {}
+
+    def _hook_source(self, path):
+        if not isinstance(path, str) or not path or "\x00" in path:
+            return None
+        raw_target = Path(path) if Path(path).is_absolute() else self.root / path
+        try:
+            if not os.path.lexists(raw_target):
+                return None
+            candidate = raw_target.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+        claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve()
+        allowed = (self.root, codex_home / "sessions", claude_home / "projects")
+        matched_root = next((base for base in allowed if candidate.is_relative_to(base)), None)
+        if matched_root is None or candidate.suffix != ".jsonl":
+            return None
+        if raw_target.is_symlink() or _has_symlink_below(matched_root, raw_target):
+            return None
+        try:
+            fd = _open_regular_fd(candidate)
+        except (OSError, ValueError):
+            return None
+        try:
+            if matched_root != self.root and not _transcript_matches_root(fd, self.root):
+                return None
+        finally:
+            os.close(fd)
+        return candidate
+
+
+def _edge(node, target, relationship):
+    targets = node.setdefault("links", {}).setdefault(relationship, [])
+    if target not in targets:
+        node["links"][relationship] = [*targets, target]
+
+
+@lru_cache(maxsize=8)
+def for_root(root):
+    return Tools(root)
