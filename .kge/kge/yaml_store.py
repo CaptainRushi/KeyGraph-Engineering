@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import copy
 import errno
+import json
 import math
 import os
 from pathlib import Path
@@ -94,7 +95,7 @@ def _validate_memory(data, name):
     for key, node in data.get("keywords", {}).items():
         if not isinstance(key, str) or not isinstance(node, dict):
             raise ValueError(f"Invalid keyword entry in {name}")
-        for field in ("where", "hash", "ok", "fail"):
+        for field in ("where", "hash", "line_hash", "window_hash", "ok", "fail"):
             if field in node and not isinstance(node[field], str):
                 raise ValueError(f"Invalid keyword {field} in {name}")
         if "score" in node:
@@ -165,15 +166,7 @@ def _load(path):
     except UnicodeDecodeError as error:
         raise ValueError(f"Invalid UTF-8 in {path.name}") from error
     try:
-        needs_scan = (
-            (("&" in text or "*" in text) and _MAYBE_ANCHOR_ALIAS.search(text))
-            or (" " * 34 in text and _MAYBE_DEEP.search(text))
-            or (any(pair in text for pair in ("[[", "{{", "[ ", "{ ", "[\n", "{\n", "[\t", "{\t"))
-                and _MAYBE_DEEP_FLOW.search(text))
-        )
-        if needs_scan:
-            _check_safe_yaml(text, path.name)
-        data = yaml.load(raw, Loader=LOADER)
+        data = _parse(text, path.name)
     except (yaml.YAMLError, RecursionError) as error:
         raise ValueError(f"Invalid KGE YAML in {path.name}") from error
     if data is not None:
@@ -185,8 +178,27 @@ def _load(path):
     return memory
 
 
+def _parse(text, name):
+    # JSON is a YAML 1.2 subset. New snapshots use it to avoid the YAML object constructor
+    # on every cold hook invocation while continuing to accept existing YAML files.
+    if text.lstrip().startswith("{"):
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            pass
+    needs_scan = (
+        (("&" in text or "*" in text) and _MAYBE_ANCHOR_ALIAS.search(text))
+        or (" " * 34 in text and _MAYBE_DEEP.search(text))
+        or (any(pair in text for pair in ("[[", "{{", "[ ", "{ ", "[\n", "{\n", "[\t", "{\t"))
+            and _MAYBE_DEEP_FLOW.search(text))
+    )
+    if needs_scan:
+        _check_safe_yaml(text, name)
+    return yaml.load(text, Loader=LOADER)
+
+
 @contextmanager
-def _locked(path):
+def _locked(path, timeout=None):
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags, 0o600)
@@ -197,7 +209,7 @@ def _locked(path):
     with os.fdopen(fd, "r+b") as lock:
         if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
             raise ValueError(f"Expected regular lock file at {path.name}")
-        deadline = time.monotonic() + LOCK_TIMEOUT
+        deadline = time.monotonic() + (LOCK_TIMEOUT if timeout is None else timeout)
         if os.name == "nt":
             import msvcrt
 
@@ -225,7 +237,11 @@ def _locked(path):
 
 
 def _replace(path, memory):
-    contents = dump(memory)
+    try:
+        contents = json.dumps(memory, ensure_ascii=True, allow_nan=False, indent=2) + "\n"
+    except (TypeError, ValueError):
+        # Preserve safe YAML values in unknown fields from existing hand-edited snapshots.
+        contents = dump(memory)
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(temp_name)
     try:
@@ -284,12 +300,12 @@ class Store:
         return cached[1]
 
     @contextmanager
-    def edit(self):
+    def edit(self, *, lock_timeout=None):
         """Hold one lock for reads, edits and replacements across both files."""
         _check_directory(self.directory, self.root)
         self.directory.mkdir(parents=True, exist_ok=True)
         _check_directory(self.directory, self.root)
-        with _locked(self.directory / "memory.lock"):
+        with _locked(self.directory / "memory.lock", lock_timeout):
             hot = _load(self.path)
             cold = _load(self.archive_path)
             hot_before = copy.deepcopy(hot)

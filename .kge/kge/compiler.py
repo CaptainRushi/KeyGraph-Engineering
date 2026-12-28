@@ -132,7 +132,7 @@ def prompt_directives(text):
     return tuple(dict.fromkeys(outputs))
 
 
-def compile_prompt(cx, raw, scope=""):
+def compile_prompt(cx, raw, scope="", *, record_hits=True):
     # Bound the lexical pass even when a pasted prompt contains a full log or source file.
     sample = raw if len(raw) <= 8192 else raw[:4096] + "\n" + raw[-4096:]
     words = db.normalize_phrase(sample).split()
@@ -141,7 +141,10 @@ def compile_prompt(cx, raw, scope=""):
     source_blocks = re.findall(r"```(?:python|py)\s*\n(.*?)```", sample, flags=re.DOTALL)
     terms = tuple(dict.fromkeys((*scorer.extract(sample),
                                  *(symbol for block in source_blocks for symbol in scorer.ast_symbols(block)))))
-    nodes = cx.execute("SELECT slug,where_ref,last_hit_turn FROM nodes WHERE scope IN ('*',?)", (scope,)).fetchall()
+    nodes = cx.execute("""
+        SELECT slug,where_ref,last_hit_turn FROM nodes
+        WHERE scope IN ('*',?) AND slug NOT IN (SELECT slug FROM graphify_nodes)
+    """, (scope,)).fetchall()
     degrees = dict(cx.execute("""
         SELECT slug,count(*) FROM (
             SELECT e.src AS slug FROM edges e
@@ -183,6 +186,7 @@ def compile_prompt(cx, raw, scope=""):
         if scorer.tier(scores[term]) != 3:
             keywords.update(dict.fromkeys(identities.get(symbol_key(term.removeprefix("#")), ())))
 
-    cx.executemany("UPDATE aliases SET hits=hits+1 WHERE phrase=? AND scope=?",
-                   ((a["phrase"], a["scope"]) for a in aliases))
+    if record_hits:
+        cx.executemany("UPDATE aliases SET hits=hits+1 WHERE phrase=? AND scope=?",
+                       ((a["phrase"], a["scope"]) for a in aliases))
     return CompiledPrompt(tuple(keywords), tuple(outputs), est_tokens(raw))

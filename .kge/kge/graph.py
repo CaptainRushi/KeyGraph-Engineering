@@ -2,6 +2,7 @@
 
 from collections import namedtuple
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
@@ -28,8 +29,8 @@ def read_blob(root, where_ref, deadline=None, *, content_needed=True):
         return "", b""
     try:
         root = Path(root).resolve()
-        target = (root / db.file_part(db.path_ref(where_ref))).resolve()
-        if not target.is_relative_to(root) or not target.is_file():
+        target = (root / db.file_part(db.path_ref(where_ref, source=True))).resolve()
+        if not target.is_relative_to(root) or db.is_secret_path(target.relative_to(root)) or not target.is_file():
             return "", b""
         flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         with os.fdopen(os.open(target, flags), "rb") as stream:
@@ -127,6 +128,18 @@ def neighbors(cx, slug, minimum=0, scope=""):
     """, (slug, minimum, scope, slug, minimum, scope))
 
 
+def source_neighbors(cx, slug, scope):
+    rows = cx.execute("""
+        SELECT e.*,0.60 AS weight FROM graphify_edges e JOIN graphify_nodes n ON n.slug=e.dst
+        WHERE e.src=? AND n.scope IN ('*',?)
+        UNION ALL
+        SELECT e.*,0.60 AS weight FROM graphify_edges e JOIN graphify_nodes n ON n.slug=e.src
+        WHERE e.dst=? AND n.scope IN ('*',?)
+        ORDER BY rel,src,dst,where_ref LIMIT 40
+    """, (slug, scope, slug, scope))
+    return ({**row, "also_seen": json.loads(row["also_seen"])} for row in rows)
+
+
 def inherit(cx, slug, scope=""):
     rows = cx.execute("""
         WITH RECURSIVE lineage(slug, parent, out_tokens) AS (
@@ -163,12 +176,13 @@ def hydrate(cx, row, root, activation=1.0, links=(), hashes=None, deadline=None,
             ref = f"{path}:{moved}"
             status = "SHIFTED" if moved != number else "FRESH"
             stale = False
-            cx.execute("UPDATE nodes SET where_ref=?,git_hash=? WHERE slug=? AND where_ref=? AND git_hash=?",
-                       (ref, live, row["slug"], row["where_ref"], digest))
+            if not row["slug"].startswith("hint:"):
+                cx.execute("UPDATE nodes SET where_ref=?,git_hash=? WHERE slug=? AND where_ref=? AND git_hash=?",
+                           (ref, live, row["slug"], row["where_ref"], digest))
             digest = live
     elif live and number and not stale and not row["line_hash"]:
         line, window = line_hashes(normalized_lines(data), number - 1)
-        if line:
+        if line and not row["slug"].startswith("hint:"):
             cx.execute("UPDATE nodes SET line_hash=?,window_hash=? WHERE slug=? AND where_ref=? AND git_hash=?",
                        (line, window, row["slug"], ref, digest))
     ok_note, fail_note = db.notes(row)
@@ -189,7 +203,10 @@ def expand(cx, root, keyword, scope=None, *, hashes=None):
     row = cx.execute("SELECT * FROM nodes WHERE slug=? AND scope IN ('*',?)", (slug, scope)).fetchone()
     if not row:
         raise ValueError(f"Keyword #{slug} was not found")
-    return hydrate(cx, row, root, links=(dict(edge) for edge in neighbors(cx, slug, scope=scope)), hashes=hashes,
+    edges = [dict(edge) for edge in neighbors(cx, slug, scope=scope)]
+    if slug.startswith("hint:"):
+        edges.extend(map(dict, source_neighbors(cx, slug, scope)))
+    return hydrate(cx, row, root, links=edges, hashes=hashes,
                    deadline=time.monotonic() + LOOKUP_SECONDS, out_tokens=inherit(cx, slug, scope), scope=scope)
 
 
@@ -229,7 +246,9 @@ def activate(cx, root, keywords, deadline=None, scope=None):
         if row:
             visible_links = links.get(slug, {}).values()
             if not visible_links and slug.startswith("hint:"):
-                visible_links = (dict(edge) for edge in neighbors(cx, slug, 0.60, scope))
+                visible_links = [dict(edge) for edge in source_neighbors(cx, slug, scope)]
+                if not visible_links:
+                    visible_links = map(dict, neighbors(cx, slug, 0.60, scope))
             active.append(hydrate(cx, row, root, strength, visible_links, hashes,
                                   deadline, inherit(cx, slug, scope), scope))
     return sorted(active, key=lambda node: (-node.score * node.activation, node.slug))

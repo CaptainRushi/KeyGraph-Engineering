@@ -79,7 +79,7 @@ class UpgradeTests(unittest.TestCase):
             """)
         for _ in range(2):
             with closing(db.connect(root)) as upgraded:
-                self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], 3)
+                self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], 5)
                 self.assertEqual(upgraded.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
                 self.assertEqual(upgraded.execute("PRAGMA journal_mode").fetchone()[0], "wal")
                 self.assertEqual(
@@ -297,15 +297,76 @@ class UpgradeTests(unittest.TestCase):
         source = self.write("graph.json", json.dumps({
             "nodes": [{"id": "a", "label": "Calculate", "source_file": "src/pay.py"},
                       {"id": "b", "label": "Check", "source_file": "tests/pay.py"}],
-            "links": [{"source": "a", "target": "b"}],
+            "links": [{"source": "a", "target": "b", "relation": "calls",
+                       "confidence": "EXTRACTED", "confidence_score": 1.0}],
         }))
         original = source.read_bytes()
         for _ in range(2):
             self.assertEqual(import_hints.import_graphify(self.cx, source, self.root), {"nodes": 2, "edges": 1})
         self.assertEqual(source.read_bytes(), original)
         self.assertEqual(tuple(self.cx.execute("SELECT min(score),count(*) FROM nodes").fetchone()), (0.60, 2))
-        self.assertEqual(self.cx.execute("SELECT weight FROM edges").fetchone()[0], 0.60)
-        self.assertTrue(compiler.compile_prompt(self.cx, "Calculate").keywords[0].startswith("hint:"))
+        slug, = compiler.compile_prompt(self.cx, "Calculate").keywords
+        self.assertTrue(slug.startswith("hint:"))
+        link, = graph.expand(self.cx, self.root, slug).links
+        self.assertEqual((link["rel"], link["weight"], link["confidence_score"]), ("calls", 0.60, 1.0))
+        self.assertEqual(len(graph.activate(self.cx, self.root, [slug])), 1)
+
+    def test_import_graphify_refreshes_source_without_truncation(self):
+        tax = {"id": "tax", "label": "calculate_tax()", "source_file": "src/tax.py", "source_location": "L1"}
+        caller = {"id": "invoice", "label": "issue_invoice()", "source_file": "src/invoice.py"}
+        prior = {"id": "old", "label": "Old"}
+        self.write("src/tax.py", "def calculate_tax(): return 8\n")
+        self.write("src/invoice.py", "issue_invoice = calculate_tax\nbackup = calculate_tax\n")
+        self.pin("manual", where_ref="src/tax.py:1", ok_note="Keep integer cents")
+        self.cx.execute("UPDATE nodes SET score=0.6 WHERE slug='manual'")
+        legacy = "hint:12345"
+        db.upsert_node(self.cx, legacy, ok_note="Imported symbol Legacy", kind="file_log", score=0.6)
+        other = self.write("other.json", json.dumps({"nodes": [{"id": "tax", "label": "Other tax"}]}))
+        import_hints.import_graphify(self.cx, other, self.root)
+        self.assertIsNone(self.cx.execute("SELECT 1 FROM nodes WHERE slug=?", (legacy,)).fetchone())
+        first = self.write("before.json", json.dumps({
+            "nodes": [tax, caller, prior],
+            "links": [{"source": "old", "target": "tax", "relation": "calls"}],
+        }))
+        self.assertEqual(import_hints.import_graphify(self.cx, first, self.root, source_id="main"),
+                         {"nodes": 3, "edges": 1})
+        old = mcp_server.call_tool(self.cx, self.root, "kge_graph_query", {"symbol": "calculate_tax"})
+        self.assertEqual([row["label"] for row in old["related"]], ["Old"])
+        self.write("src/tax.py", "# New rate\n\ndef calculate_tax(): return 9\n")
+        padding = [{"id": f"fn{i}", "label": f"fn{i}"} for i in range(600)]
+        updated = self.write("after.json", json.dumps({
+            "nodes": [*padding, {**tax, "source_location": "L3"}, caller],
+            "links": [{"source": f"fn{i}", "target": "tax", "relation": "contains"} for i in range(600)] + [
+                {"source": "invoice", "target": "tax", "relation": "calls", "confidence": "EXTRACTED",
+                 "source_file": "src/invoice.py", "source_location": "L1",
+                 "also_seen": [{"source_file": "src/invoice.py", "source_location": "L2",
+                                "confidence": "INFERRED", "confidence_score": 0.8}]},
+            ],
+        }))
+        for _ in range(2):
+            self.assertEqual(import_hints.import_graphify(self.cx, updated, self.root, source_id="main"),
+                             {"nodes": 602, "edges": 601})
+        current = mcp_server.call_tool(self.cx, self.root, "kge_graph_query", {"symbol": "calculate_tax"})
+        self.assertEqual(current["symbol"]["slug"], old["symbol"]["slug"])
+        self.assertEqual(current["symbol"]["where_ref"], "src/tax.py:3")
+        only, = current["related"]
+        self.assertEqual((only["label"], only["call_site"], only["confidence"]),
+                         ("issue_invoice()", "src/invoice.py:1", "EXTRACTED"))
+        self.assertEqual(only["also_seen"], [
+            {"where_ref": "src/invoice.py:2", "confidence": "INFERRED", "confidence_score": 0.8}
+        ])
+        self.assertEqual(self.cx.execute("SELECT count(*) FROM graphify_edges").fetchone()[0], 601)
+        self.assertEqual(self.cx.execute("SELECT count(*) FROM nodes").fetchone()[0], 604)
+        self.assertEqual(graph.expand(self.cx, self.root, current["symbol"]["slug"]).status, "FRESH")
+        self.assertEqual(self.cx.execute("SELECT ok_note FROM nodes WHERE slug='manual'").fetchone()[0],
+                         "Keep integer cents")
+        for _ in range(10):
+            verifier.decay(self.cx, ())
+        self.assertEqual(self.cx.execute("SELECT count(*) FROM graphify_edges").fetchone()[0], 601)
+        bad = self.write("after.json", '{"links":[]}')
+        with self.assertRaises(ValueError):
+            import_hints.import_graphify(self.cx, bad, self.root, source_id="main")
+        self.assertEqual(self.cx.execute("SELECT count(*) FROM graphify_edges").fetchone()[0], 601)
 
     @unittest.skipUnless(hasattr(daemon.socket, "AF_UNIX"), "requires Unix sockets")
     def test_daemon_receives_real_hook_requests_and_falls_back(self):
@@ -354,7 +415,7 @@ class UpgradeTests(unittest.TestCase):
                 INSERT INTO aliases(phrase,kind,target) VALUES ('feature term','kw','#feat');
             """)
         with closing(db.connect(root)) as upgraded:
-            self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], 5)
             self.assertEqual(
                 upgraded.execute("SELECT scope FROM aliases WHERE phrase='feature term'").fetchone()[0], "feature"
             )

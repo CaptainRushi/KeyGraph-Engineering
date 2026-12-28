@@ -2,32 +2,16 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 from pathlib import Path, PurePosixPath
 import re
 
-from . import db
-from .recall import file_hash, file_path, normalize, slug
+from . import db, graph
+from .recall import file_snapshot, file_path, normalize, slug
 
-PRIVATE = (r"(?:thoughts?|thinking|reasoning(?:[_ -](?:content|summary|details))?|"
-           r"chain[_ -]of[_ -]thought|analysis|redacted_thinking|scratchpad)")
-PRIVATE_TAG = re.compile(rf"<(?P<tag>{PRIVATE})\b[^>]*>.*?(?:</(?P=tag)\s*>|\Z)", re.I | re.S)
-PRIVATE_FIELD = re.compile(rf"\b(?:{PRIVATE})[\s\"']*:", re.I)
-PRIVATE_MARKER = re.compile(rf"</?{PRIVATE}\b|\b(?:reasoning_content|redacted_thinking|chain[_ -]of[_ -]thought)\b", re.I)
-NOISE = re.compile(
-    rf"^(?:(?:{PRIVATE}|(?:(?:tool|raw)[ _])?(?:stdout|stderr|output)|terminal output|tool(?: result)?)\b\s*:|"
-    r"Traceback \(most recent call last\):|Stack trace:|\+\+\+|---|@@)", re.I
-)
-SECRET = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-    r"|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
-    r"|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"
-    r"|[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"
-    r"|(?:token|pass(?:word|wd)?|pwd|secret|api[_ -]?key|auth[_ -]?key|credential)\s*[:=]\s*\S+",
-    re.I,
-)
+from .memory_text import NOISE, PRIVATE_FIELD, PRIVATE_MARKER, PRIVATE_TAG, short as _short
+
 FACT = re.compile(
     r"^(?:(?P<label>decision|fix|result|outcome|failed|failure|dead end|rejected|avoid|error)\s*:\s*|"
     r"(?P<action>added|built|changed|chose|confirmed|fixed|implemented|kept|rejected|removed|"
@@ -51,12 +35,6 @@ class Facts:
     timestamp: str = ""
     paths: dict = field(default_factory=dict)
     outputs: list = field(default_factory=list)
-
-
-def _short(text, limit):
-    if PRIVATE_MARKER.search(text) or PRIVATE_FIELD.search(text) or SECRET.search(text):
-        return ""
-    return db.clean_text(text, limit)
 
 
 def _anchor(root, raw, line=1):
@@ -273,7 +251,10 @@ def distill(root, raw, *, final_message="", last_turn=False):
 
     keywords = {}
     aliases = {}
-    hashes = {}
+    @lru_cache(maxsize=4)
+    def snapshot(filename):
+        return file_snapshot(root, filename, lines_needed=True)
+
     delta = ""
     timestamp = ""
     for fact in facts:
@@ -292,13 +273,15 @@ def distill(root, raw, *, final_message="", last_turn=False):
             cohort.append(key)
             if key in keywords:
                 continue
-            if filename and filename not in hashes:
-                hashes[filename] = file_hash(root, where)
+            digest, code = snapshot(filename) if filename else ("", [])
+            line, window = graph.line_hashes(code, graph.line_number(where) - 1)
             node = {
-                "where": where, "hash": hashes.get(filename, ""),
+                "where": where, "hash": digest,
                 "score": 0.65 if note or fact.failed else 0.25,
                 "ok": note, "fail": fact.failed, "out": fact.outputs, "links": {}, "sessions": [],
             }
+            if line:
+                node.update(line_hash=line, window_hash=window)
             keywords[key] = node
             if filename:
                 aliases.setdefault(normalize(filename), key)

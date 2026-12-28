@@ -332,16 +332,26 @@ class KGEEndToEnd(unittest.TestCase):
             call(7, "kge_learn_alias", phrase="refresh credentials", kind="kw", target="#auth:refresh"),
             call(8, "kge_session_close", session_id="smoke", anchors=["#auth:refresh"], delta="Verified alias"),
             call(9, "kge_pin", slug="wrong", where_ref="../outside.py"),
+            call(10, "kge_work_save", task="stdio", goal="Keep the task after the stdio server starts",
+                 next_step="Run the focused tests"),
+            call(11, "kge_work_resume", task="stdio"),
+            call(12, "kge_check_status", argv=["pytest"], task="stdio"),
+            call(13, "kge_graph_query", symbol="not_indexed"),
         ]
         lines = self.run_script("mcp_server.py", "\n".join(map(json.dumps, requests)) + "\n")
         messages = {message["id"]: message["result"] for message in map(json.loads, lines.splitlines())}
         self.assertEqual(messages[1]["protocolVersion"], "2025-11-25")
         self.assertEqual({tool["name"] for tool in messages[2]["tools"]}, {
             "kge_expand", "kge_expand_many", "kge_pin", "kge_link", "kge_learn_alias", "kge_session_close",
-            "kge_recall", "kge_get", "kge_compress_session", "kge_alias",
+            "kge_recall", "kge_get", "kge_compress_session", "kge_alias", "kge_graph_query",
+            "kge_work_save", "kge_work_resume", "kge_check_status",
         })
         self.assertEqual(messages[4]["structuredContent"]["ok_note"], "Verified")
         self.assertTrue(messages[9]["isError"])
+        self.assertEqual(messages[10]["structuredContent"]["status"], "open")
+        self.assertEqual(messages[11]["structuredContent"]["next_step"], "Run the focused tests")
+        self.assertEqual(messages[12]["structuredContent"]["status"], "missing")
+        self.assertEqual(messages[13]["structuredContent"]["status"], "missing")
         for method, event_name, expected in [
             ("hook-session-start", "SessionStart", "[LAST] Verified alias"),
             ("hook-pre-prompt", "UserPromptSubmit", "[OUT] @keep_tests"),

@@ -105,7 +105,12 @@ def worktree_fingerprint(root, *, ignore=(), timeout=WORKTREE_TIMEOUT):
         ).stdout
         digest = hashlib.sha256()
         for name in sorted(set(listing.split(b"\0"))):
-            if not name or name in (b".kge/memory.sqlite", b".kge/hook.sock") or name.startswith(b".kge/memory.sqlite-"):
+            if not name:
+                continue
+            if name.startswith(b".kge/") and name.count(b"/") == 1 and (
+                os.fsdecode(name[5:]) in db.KGE_INTERNAL
+                or name[5:].startswith((b"memory.sqlite", b".memory.yaml.", b".archive.yaml."))
+            ):
                 continue
             if time.monotonic() >= deadline:
                 return None
@@ -340,7 +345,7 @@ def decay(cx, touched, scope=""):
             ELSE score * CASE min(recall_hits,4) WHEN 0 THEN ? WHEN 1 THEN ?
                        WHEN 2 THEN ? WHEN 3 THEN ? ELSE ? END *
                 CASE WHEN injected_count>=8 AND helped_count*8<injected_count THEN 0.88 ELSE 1 END
-        END WHERE last_hit_turn<? AND scope IN ('*',?)
+        END WHERE last_hit_turn<? AND scope IN ('*',?) AND slug NOT IN (SELECT slug FROM graphify_nodes)
     """, (db.INVARIANT_FLOOR, rates[0], math.exp(-FILE_LOG_DECAY), *rates, turn, scope))
     # Active low-score bridge nodes can be refreshed by a new explicit pin.
     cx.execute("DELETE FROM nodes WHERE score < 0.4 AND kind<>'invariant' AND scope IN ('*',?)", (scope,))
@@ -390,7 +395,10 @@ def checkpoint(cx, root, session_id, state, errors):
         touched.append(slug)
         notes.append(slug)
     for slug in keys:
-        row = cx.execute("SELECT slug FROM nodes WHERE slug=? AND scope IN ('*',?)", (slug, scope)).fetchone()
+        row = cx.execute("""
+            SELECT slug FROM nodes WHERE slug=? AND scope IN ('*',?)
+            AND slug NOT IN (SELECT slug FROM graphify_nodes)
+        """, (slug, scope)).fetchone()
         if row:
             touched.append(slug)
     anchors = tuple(dict.fromkeys([*keys, *touched]))[:8]
@@ -399,7 +407,7 @@ def checkpoint(cx, root, session_id, state, errors):
     if successful and not state["retries"]:
         cx.executemany("""
             UPDATE nodes SET helped_count=helped_count+1,score=min(1.0,score+0.025)
-            WHERE slug=? AND scope IN ('*',?)
+            WHERE slug=? AND scope IN ('*',?) AND slug NOT IN (SELECT slug FROM graphify_nodes)
         """, ((slug, scope) for slug in observed))
     if successful:
         for dead in state.get("failures", ()):
@@ -444,6 +452,7 @@ def existing_anchor(cx, path, scope):
     pattern = path.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]") + ":[0-9]*"
     return cx.execute("""
         SELECT * FROM nodes WHERE (where_ref=? OR where_ref GLOB ?) AND scope IN ('*',?)
+        AND slug NOT IN (SELECT slug FROM graphify_nodes)
         ORDER BY kind='file_log',score DESC,slug LIMIT 1
     """, (path, pattern, scope)).fetchone()
 

@@ -20,6 +20,16 @@ _maintenance = {}
 RELATIONS = ("causes", "fixes", "depends_on", "breaks", "part_of")
 SLUG = r"[a-z0-9][a-z0-9_-]*(?::[a-z0-9][a-z0-9_-]*)*"
 DIRECTIVE = r"(?:@max_diff_lines:[0-9]{1,6}|@only_files:[A-Za-z0-9_./*?\[\]-]{1,120}|@[a-z][a-z0-9_]*)"
+SECRET_NAMES = frozenset({
+    ".env", ".netrc", ".npmrc", ".pypirc", "credentials", "credentials.json",
+    "id_dsa", "id_ecdsa",
+})
+SECRET_PREFIXES = (".env.", "id_rsa", "id_ed25519")
+SECRET_SUFFIXES = (
+    ".jsonl", ".sqlite", ".sqlite-wal", ".sqlite-shm",
+    ".pem", ".key", ".p12", ".pfx", ".keystore", ".kdbx",
+)
+KGE_INTERNAL = frozenset({"memory.yaml", "archive.yaml", "memory.lock", "hook.sock"})
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes (
     slug TEXT PRIMARY KEY, parent TEXT REFERENCES nodes(slug) ON DELETE SET NULL,
@@ -124,6 +134,47 @@ CREATE TRIGGER aliases_cleanup AFTER DELETE ON nodes BEGIN
 END;
 """
 
+MIGRATION_4 = """
+CREATE TABLE graphify_nodes (
+    slug TEXT PRIMARY KEY REFERENCES nodes(slug) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    source TEXT NOT NULL,
+    label TEXT NOT NULL,
+    symbol TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX graphify_source ON graphify_nodes(scope,source);
+CREATE INDEX graphify_symbol ON graphify_nodes(scope,symbol);
+CREATE TABLE graphify_edges (
+    src TEXT NOT NULL REFERENCES graphify_nodes(slug) ON DELETE CASCADE,
+    dst TEXT NOT NULL REFERENCES graphify_nodes(slug) ON DELETE CASCADE,
+    rel TEXT NOT NULL,
+    where_ref TEXT NOT NULL,
+    confidence TEXT NOT NULL,
+    confidence_score REAL,
+    also_seen TEXT NOT NULL,
+    PRIMARY KEY (src,dst,rel,where_ref)
+) WITHOUT ROWID;
+CREATE INDEX graphify_dst ON graphify_edges(dst);
+"""
+
+MIGRATION_5 = """
+CREATE TABLE work_checkpoints (
+    scope TEXT NOT NULL, task TEXT NOT NULL, session_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('open','done')),
+    revision INTEGER NOT NULL, state TEXT NOT NULL, updated REAL NOT NULL,
+    PRIMARY KEY(scope,task)
+) WITHOUT ROWID;
+CREATE INDEX work_session ON work_checkpoints(scope,status,session_id,updated);
+CREATE TABLE check_receipts (
+    scope TEXT NOT NULL, task TEXT NOT NULL, invocation TEXT NOT NULL,
+    kind TEXT NOT NULL, label TEXT NOT NULL, result TEXT NOT NULL,
+    snapshot TEXT NOT NULL, exit_code INTEGER NOT NULL, finished REAL NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY(scope,task,invocation)
+) WITHOUT ROWID;
+CREATE INDEX check_recent ON check_receipts(scope,task,finished);
+"""
+
 
 def run_sql(cx, script):
     statement = ""
@@ -136,7 +187,7 @@ def run_sql(cx, script):
 
 def migrate(cx):
     version = cx.execute("PRAGMA user_version").fetchone()[0]
-    if version == 3:
+    if version == 5:
         return
     with write(cx):
         version = cx.execute("PRAGMA user_version").fetchone()[0]
@@ -149,8 +200,14 @@ def migrate(cx):
             version = 2
         if version == 2:
             run_sql(cx, MIGRATION_3)
-            cx.execute("PRAGMA user_version=3")
-        elif version != 3:
+            version = 3
+        if version == 3:
+            run_sql(cx, MIGRATION_4)
+            version = 4
+        if version == 4:
+            run_sql(cx, MIGRATION_5)
+            cx.execute("PRAGMA user_version=5")
+        elif version != 5:
             raise sqlite3.DatabaseError(f"Unsupported KGE database schema version {version}")
 
 
@@ -247,7 +304,22 @@ def clean_text(value, limit):
     return " ".join(value[:limit * 4].split())[:limit]
 
 
-def path_ref(value):
+def is_secret_path(path):
+    relative = path if isinstance(path, PurePosixPath) else PurePosixPath(str(path).replace("\\", "/"))
+    if not relative.parts:
+        return False
+    name = relative.name.casefold()
+    return (
+        ".git" in relative.parts
+        or name in SECRET_NAMES or name.startswith(SECRET_PREFIXES)
+        or name.endswith(SECRET_SUFFIXES)
+        or (relative.parts[0] == ".kge" and (
+            name.startswith("memory.sqlite") or name in KGE_INTERNAL or name.endswith(".tmp")
+        ))
+    )
+
+
+def path_ref(value, *, source=False):
     if not isinstance(value, str) or not value or len(value) > 512:
         raise ValueError("Expected a repository-relative file path")
     normalized = value.replace("\\", "/")
@@ -258,7 +330,7 @@ def path_ref(value):
     if (
         path.is_absolute() or ":" in match[1]
         or any(ord(char) < 32 for char in match[1]) or ".." in path.parts or not path.parts
-        or path.parts[0] in (".git", ".kge")
+        or is_secret_path(path) or (not source and path.parts[0] == ".kge")
     ):
         raise ValueError("File reference must name a worktree file")
     return path.as_posix() + (f":{match[2]}" if match[2] else "")
@@ -277,17 +349,29 @@ def unit_number(value):
     return float(value)
 
 
-def branch(root):
+def git_head(root):
     git = Path(root) / ".git"
     try:
         if git.is_file():
             pointer = git.read_text(encoding="utf-8").strip().removeprefix("gitdir: ")
             git = git.parent / pointer
-        head = (git / "HEAD").read_text(encoding="utf-8").strip()
-        prefix = "ref: refs/heads/"
-        return head[len(prefix):] if head.startswith(prefix) else ""
+        return (git / "HEAD").read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
         return ""
+
+
+def branch(root):
+    head = git_head(root)
+    prefix = "ref: refs/heads/"
+    return head[len(prefix):] if head.startswith(prefix) else ""
+
+
+def work_scope(root):
+    """Branch identity for durable work checkpoints, including detached worktrees."""
+    ref = git_head(root)
+    if ref.startswith("ref: refs/heads/"):
+        return ref
+    return "detached:" + ref if re.fullmatch(r"[0-9a-f]{40,64}", ref) else "worktree"
 
 
 def check_scope(scope):
@@ -323,7 +407,7 @@ def rebalance(cx):
 
 def upsert_node(cx, slug, *, parent=None, where_ref="", git_hash="", ok_note="",
                 fail_note="", out_tokens=(), score=0.8, kind="decision", scope="*",
-                line_hash="", window_hash="", err_sig=""):
+                line_hash="", window_hash="", err_sig="", source_ref=False):
     slug = slug_id(slug)
     if kind not in KINDS:
         raise ValueError("Invalid memory kind")
@@ -357,7 +441,7 @@ def upsert_node(cx, slug, *, parent=None, where_ref="", git_hash="", ok_note="",
             last_hit_turn=excluded.last_hit_turn, updated_at=excluded.updated_at,
             kind=excluded.kind, scope=excluded.scope, line_hash=excluded.line_hash,
             window_hash=excluded.window_hash, err_sig=excluded.err_sig, archive=NULL
-    """, (slug, parent, score, path_ref(where_ref) if where_ref else "", git_hash,
+    """, (slug, parent, score, path_ref(where_ref, source=source_ref) if where_ref else "", git_hash,
           clean_text(ok_note, 240), clean_text(fail_note, 180), " ".join(directives(out_tokens)),
           get_meta(cx, "turn", 0), time.time(), kind, scope, line_hash, window_hash, err_sig))
     return True

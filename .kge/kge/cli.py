@@ -31,7 +31,10 @@ if (__name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("ho
                     _answer = daemon.request(_client, _wire)
                     if not isinstance(_answer, dict) or "error" in _answer or "result" not in _answer:
                         raise ValueError("Invalid daemon response")
-                    print(json.dumps(_answer["result"], ensure_ascii=False))
+                    from . import hook_memory
+
+                    _result = hook_memory.finish(sys.argv[1], _root, _event, _answer["result"], 280, None)
+                    print(json.dumps(_result, ensure_ascii=False))
                     raise SystemExit(0)
             except (OSError, ValueError, TypeError):
                 pass
@@ -50,7 +53,8 @@ TEST_PATH = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_|[._](?:test|s
 CHECK_STATUS = "KGE_CHECK_EXIT="
 PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 HOOKS = ("hook-session-start", "hook-pre-prompt", "hook-post-tool", "hook-stop")
-COMMANDS = (*HOOKS, "stats", "cochange", "daemon", "import-graphify")
+COMMANDS = (*HOOKS, "stats", "cochange", "daemon", "import-graphify", "graphify-index", "graphify-query",
+            "work-save", "work-resume")
 NON_EXECUTION_FLAGS = frozenset({
     "--help", "--version", "--collect-only", "--collectonly", "--co", "--list", "--list-tests",
     "--listtests", "--list-test-files", "--listtestfiles", "--dry-run", "--dryrun", "--no-run",
@@ -84,8 +88,12 @@ def session_start(cx, event, cap, window, root=db.ROOT):
         anchors = index_anchors(cx, cache, scope)
         db.save_cache(cx, session, cache)
     delta = verifier.latest_delta(cx, session, scope)
-    return additional_context("SessionStart", packer.pack(anchors, token_cap=cap,
-                                                           context_window=window, delta=delta))
+    packet = packer.pack(anchors, token_cap=cap, context_window=window, delta=delta)
+    if event.get("source") != "clear":
+        from . import work
+
+        packet = work.context(cx, root, session, packet, cap, window)
+    return additional_context("SessionStart", packet)
 
 
 def index_anchors(cx, cache, scope):
@@ -129,7 +137,8 @@ def pre_prompt(cx, root, event, cap, window, start):
             cache = {"scope": scope}
         seen = cache.get("seen", {})
         anchors = index_anchors(cx, cache, scope)
-        risk = (bool(outputs) or any(node.stale or node.kind == "dead_end" for node in active)
+        risk = (bool(outputs) or any(node.stale or node.kind == "dead_end" or node.slug.startswith("hint:")
+                                     for node in active)
                 or bool(verifier.error_signature(prompt)[0]) or cache.get("failed", False))
         emitted = {}
         packet = packer.pack(anchors, keywords, outputs, active, token_cap=cap, context_window=window,
@@ -196,11 +205,20 @@ def wrapped_runner(args):
             and Path(args[1]).parts[-3:] == (".kge", "kge", "cli.py") and args[2:4] == ["check", "--"])
 
 
+def verified_runner(args):
+    return (len(args) >= 5 and PYTHON.fullmatch(Path(args[0]).name)
+            and Path(args[1]).parts[-3:] == (".kge", "kge", "cli.py") and args[2] == "verify" and "--" in args[3:])
+
+
 def runner_checks(args):
     if not args:
         return ()
     if wrapped_runner(args):
         args = args[4:]
+    elif verified_runner(args):
+        args = args[args.index("--", 3) + 1:]
+    if not args:
+        return ()
     if any(arg in ("-h", "-V") or arg.split("=", 1)[0].lower() in NON_EXECUTION_FLAGS for arg in args[1:]):
         return ()
     if args[:2] in (["npm", "test"], ["pnpm", "test"], ["yarn", "test"]) or args[:3] in (
@@ -286,15 +304,19 @@ def reported_status(output, wrapped, *, truncated_tail=False):
     return None
 
 
+def tool_command(event):
+    tool_input = event.get("tool_input", {})
+    command = tool_input.get("command", tool_input.get("cmd", "")) if isinstance(tool_input, dict) else ""
+    return command if isinstance(command, str) else ""
+
+
 def tool_observation(root, event):
     if event.get("tool_target_is_remote"):
         return {}, {}
     response = event.get("tool_response")
     tool = event.get("tool_name", "")
     tool_input = event.get("tool_input", {})
-    command = tool_input.get("command", tool_input.get("cmd", "")) if isinstance(tool_input, dict) else ""
-    if not isinstance(command, str):
-        command = ""
+    command = tool_command(event)
     status = None
     edits = {}
     shell_tools = ("Bash", "exec_command", "shell_command", "Shell")
@@ -346,7 +368,12 @@ def tool_observation(root, event):
     checks = {}
     if kinds:
         output = tool_output(response)
-        if (piped and status != "failed") or status is None:
+        if verified_runner(args):
+            from . import verification
+
+            match = re.search(rf"(?m)^{verification.MARKER}(passed|failed)\s*\Z", output[-256:])
+            status = ("failed" if status == "failed" else match[1]) if match else None
+        elif (piped and status != "failed") or status is None:
             status = reported_status(output, wrapped, truncated_tail=tail_cmd == "head")
         if status and not (status == "passed" and "tests" in kinds and empty_test_run(output)):
             checks = dict.fromkeys(kinds, status)
@@ -377,6 +404,10 @@ def observed_pin(event):
 def post_tool(cx, root, event, edits, checks):
     key = state_key(event)
     snapshot = verifier.worktree_fingerprint(root) if "passed" in checks.values() else None
+    if snapshot:
+        args, _ = _parse_runner(tool_command(event))
+        if verified_runner(args) and not has_current_receipt(cx, root, event, args, snapshot):
+            checks = {kind: status for kind, status in checks.items() if status != "passed"}
     with db.write(cx):
         state = db.get_meta(cx, key)
         if not same_turn(state, event):
@@ -418,6 +449,31 @@ def post_tool(cx, root, event, edits, checks):
                     state["repeat_failure"] = True
         db.set_meta(cx, key, state)
     return {}
+
+
+def has_current_receipt(cx, root, event, args, snapshot):
+    import argparse
+
+    from . import verification
+
+    separator = args.index("--", 3)
+    parser = verification_parser("verify", for_hook=True)
+    try:
+        options, unknown = parser.parse_known_args(args[3:separator])
+        tool_input = event.get("tool_input", {})
+        cwd = (root / (tool_input.get("workdir") or event.get("cwd") or ".")).resolve()
+        command = tool_command(event)
+        if match := re.match(r"\s*cd\s+([A-Za-z0-9_./-]+)\s+&&", command):
+            cwd /= match[1]
+        installed_root = (cwd / args[1]).resolve().parents[2]
+        check_root = (cwd / options.root).resolve() if options.root is not None else installed_root
+        if unknown or check_root != root:
+            return False
+        receipt = verification.lookup(cx, root, db.work_scope(root), args[separator + 1:],
+                                      task=options.task, cwd=cwd)
+        return bool(receipt and receipt["result"] == "passed" and receipt["snapshot"] == snapshot)
+    except (argparse.ArgumentError, IndexError, OSError, TypeError, ValueError):
+        return False
 
 
 def stop(cx, root, event):
@@ -477,6 +533,8 @@ def main():
     start = time.monotonic()
     if len(sys.argv) > 1 and (sys.argv[1].startswith("kge_") or sys.argv[1] == "hook-yaml"):
         return yaml_main()
+    if len(sys.argv) > 1 and sys.argv[1] in ("verify", "check-status"):
+        return verification_main()
     if sys.argv[1:3] == ["check", "--"]:
         import subprocess
 
@@ -499,32 +557,105 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=COMMANDS)
-    parser.add_argument("source", nargs="?", type=Path)
+    parser.add_argument("source", nargs="?")
     parser.add_argument("--root", type=Path, default=db.ROOT)
     parser.add_argument("--token-cap", type=int, default=packer.DEFAULT_CAP)
     parser.add_argument("--context-window", type=int)
     parser.add_argument("--idle-seconds", type=float, default=600)
+    parser.add_argument("--source-id", help="Stable name for a Graphify import across different export paths")
+    parser.add_argument("--kind", default="callers", choices=("callers", "callees", "tests", "impact"))
+    parser.add_argument("--depth", type=int, default=1)
+    parser.add_argument("--limit", type=int, default=25)
     args = parser.parse_args()
     root = args.root.resolve()
     if args.command == "daemon":
         return daemon_main(root, args.idle_seconds)
-    if args.command == "import-graphify":
-        if args.source is None:
-            parser.error("import-graphify requires the source JSON path")
-        from . import import_hints
+    if args.command in ("work-save", "work-resume"):
+        from . import work
 
         try:
             with closing(db.connect(root)) as cx:
-                result = import_hints.import_graphify(cx, args.source, root)
+                if args.command == "work-save":
+                    if args.source is None:
+                        parser.error("work-save requires a task ID and a JSON object on stdin")
+                    raw = sys.stdin.buffer.read(16 * 1024 + 1)
+                    if len(raw) > 16 * 1024:
+                        raise ValueError("Checkpoint JSON exceeds 16 KiB")
+                    fields = json.loads(raw)
+                    if not isinstance(fields, dict):
+                        raise ValueError("Expected a checkpoint JSON object")
+                    result = work.save(cx, root, args.source, **fields)
+                else:
+                    result = work.resume(cx, root, args.source)
+        except (OSError, ValueError, TypeError, sqlite3.Error) as error:
+            print(f"KGE: {error}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if args.command in ("import-graphify", "graphify-index", "graphify-query"):
+        if args.command == "graphify-index" and args.source is not None:
+            parser.error("graphify-index takes the repository from --root or the installed checkout")
+        if args.command in ("import-graphify", "graphify-query") and not args.source:
+            parser.error("Expected a JSON export for import-graphify or a symbol for graphify-query")
+        from . import import_hints, source_graph
+        import subprocess
+
+        try:
+            if args.command == "graphify-index":
+                subprocess.run(["graphify", "extract", ".", "--code-only"], cwd=root,
+                               stdout=sys.stderr, check=True)
+                source = root / "graphify-out" / "graph.json"
+            elif args.command == "import-graphify":
+                source = Path(args.source)
+            with closing(db.connect(root)) as cx:
+                if args.command == "graphify-query":
+                    result = source_graph.query(cx, db.branch(root), args.source, args.kind, args.depth, args.limit)
+                else:
+                    result = import_hints.import_graphify(cx, source, root, source_id=args.source_id)
                 db.maintain(cx, root)
-        except (OSError, ValueError, sqlite3.Error) as error:
+        except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as error:
             print(f"KGE: {error}", file=sys.stderr)
             return 1
         print(json.dumps(result))
         return 0
     if args.source is not None:
-        parser.error("Only import-graphify accepts a source path")
+        parser.error("Unexpected positional argument")
     return run(args.command, root, args.token_cap, args.context_window, start)
+
+
+def verification_parser(command, *, for_hook=False):
+    import argparse
+
+    parser = argparse.ArgumentParser(prog=command, add_help=not for_hook, allow_abbrev=False,
+                                     exit_on_error=not for_hook,
+                                     usage=f"{command} [--root ROOT] [--task TASK] -- COMMAND [ARG ...]")
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--task")
+    return parser
+
+
+def verification_main():
+    from . import verification
+
+    command, *arguments = sys.argv[1:]
+    parser = verification_parser(command)
+    options = parser.parse_args(arguments[:arguments.index("--")] if "--" in arguments else arguments)
+    if "--" not in arguments or not (argv := arguments[arguments.index("--") + 1:]):
+        parser.error("Pass the exact command and arguments after --")
+    kinds = runner_checks(argv)
+    if not kinds or wrapped_runner(argv) or verified_runner(argv):
+        parser.error("Expected a supported test or typecheck runner")
+    root, cwd = (options.root or db.ROOT).resolve(), Path.cwd().resolve()
+    try:
+        if command == "verify":
+            return verification.verify(root, argv, kinds[0], task=options.task, cwd=cwd)
+        with closing(db.connect(root)) as cx:
+            result = verification.status(cx, root, argv, task=options.task, cwd=cwd)
+        print(json.dumps(result))
+        return 0
+    except (OSError, ValueError, sqlite3.Error) as error:
+        print(f"KGE: {error}", file=sys.stderr)
+        return 1
 
 
 def yaml_main():
@@ -641,10 +772,13 @@ def execute(command, root, cap, window, start, event, *, connection=None):
 
 
 def run(command, root, cap, window, start):
+    from . import hook_memory
+
     try:
         event = ({} if command in ("stats", "cochange") else json.loads(_fast_payload)
                  if _fast_payload is not None else json.load(sys.stdin))
         result = execute(command, root, cap, window, start, event)
+        result = hook_memory.finish(command, root, event, result, cap, window)
     except (OSError, ValueError, sqlite3.Error) as error:
         print(f"KGE: {error}", file=sys.stderr)
         return 1
