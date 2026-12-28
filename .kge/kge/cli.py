@@ -529,7 +529,19 @@ def main():
 
 def yaml_main():
     import argparse
-    from . import recall, tools
+
+    try:
+        from . import recall, tools
+    except ModuleNotFoundError as error:
+        if error.name != "yaml":
+            raise
+        message = "PyYAML is required for YAML memory tools: python3 -m pip install -r .kge/requirements.txt"
+        if len(sys.argv) > 1 and sys.argv[1] == "hook-yaml":
+            print(message, file=sys.stderr)
+            print("{}")
+            return 0
+        print(f"KGE: {message}", file=sys.stderr)
+        return 1
 
     commands = argparse.ArgumentParser(description="KGE YAML memory tools")
     subcommands = commands.add_subparsers(dest="command", required=True)
@@ -562,7 +574,10 @@ def yaml_main():
             result = client.hook(json.load(sys.stdin), options["event"])
         else:
             if options.get("source_path_or_text") == "-":
-                options["source_path_or_text"] = sys.stdin.read()
+                raw = sys.stdin.buffer.read(tools.MAX_SOURCE_BYTES + 1)
+                if len(raw) > tools.MAX_SOURCE_BYTES:
+                    raise ValueError(f"Source text exceeds {tools.MAX_SOURCE_BYTES} byte limit")
+                options["source_path_or_text"] = raw.decode("utf-8", errors="replace")
             result = getattr(client, command)(**options)
     except (OSError, ValueError) as error:
         if command != "hook-yaml":

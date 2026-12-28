@@ -72,11 +72,11 @@ def _wire(script, arguments, text, root):
 
 
 def _hook_wire(event, root):
-    config = json.loads((ROOT / ".codex/hooks.json").read_text(encoding="utf-8"))
-    command = config["hooks"][event["hook_event_name"]][0]["hooks"][0]["command"]
-    completed = subprocess.run(["sh", "-c", command + ' --root "$1"', "kge-hook", str(root)],
-                               cwd=ROOT / ".kge", input=json.dumps(event), text=True,
-                               capture_output=True, timeout=15, check=True)
+    completed = subprocess.run(
+        [sys.executable, str(CLI), "hook-yaml", event["hook_event_name"], "--root", str(root)],
+        cwd=ROOT / ".kge", input=json.dumps(event), text=True,
+        capture_output=True, timeout=15, check=True,
+    )
     return json.loads(completed.stdout)
 
 

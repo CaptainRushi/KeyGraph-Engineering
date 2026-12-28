@@ -19,8 +19,14 @@ NOISE = re.compile(
     r"Traceback \(most recent call last\):|Stack trace:|\+\+\+|---|@@)", re.I
 )
 SECRET = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|"
-    r"github_pat_[A-Za-z0-9_]{20,})\b|\b(?:token|password|secret|api[_ -]?key)\s*[:=]\s*\S+", re.I
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
+    r"|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"
+    r"|(?:token|pass(?:word|wd)?|pwd|secret|api[_ -]?key|auth[_ -]?key|credential)\s*[:=]\s*\S+",
+    re.I,
 )
 FACT = re.compile(
     r"^(?:(?P<label>decision|fix|result|outcome|failed|failure|dead end|rejected|avoid|error)\s*:\s*|"
@@ -92,6 +98,7 @@ def _prose(fact, root, text, *, request=False, plain=False):
     text = PRIVATE_TAG.sub("", text)
     fence = None
     skip = False
+    saw_noise = False
     for raw in text.splitlines():
         line = raw.strip()
         if fence:
@@ -110,12 +117,21 @@ def _prose(fact, root, text, *, request=False, plain=False):
             skip = False
             request = line.casefold().startswith("user")
             line = visible[1]
+            if saw_noise and (request or re.match(
+                r"^(?:decision|fix|result|outcome|failed|failure|dead end|rejected|avoid|error|out|output rules?)\s*:",
+                line, re.I,
+            )):
+                skip = True
+                continue
         if NOISE.match(line) or PRIVATE_FIELD.search(line) or PRIVATE_MARKER.search(line):
             skip = True
+            saw_noise = True
         if skip:
             continue
         cue = FACT.match(line)
-        if request or re.match(r"^(?:out|output rules?)\s*:", line, re.I):
+        if (request and not saw_noise) or (
+            not saw_noise and re.match(r"^(?:out|output rules?)\s*:", line, re.I)
+        ):
             _outputs(fact, line)
         if request or not cue or not _short(line, 140):
             continue

@@ -9,10 +9,11 @@ import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from kge import db, graph, packer, tools, verifier
+    from kge import db, graph, packer, verifier
 else:
-    from . import db, graph, packer, tools, verifier
+    from . import db, graph, packer, verifier
 
+YAML_TOOLS = ("kge_recall", "kge_get", "kge_compress_session", "kge_link", "kge_alias")
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TEXT = {"type": "string"}
 UNIT = {"type": "number", "minimum": 0, "maximum": 1}
@@ -78,7 +79,18 @@ def call_tool(cx, root, name, args):
     _, properties, required = TOOLS[name]
     if not isinstance(args, dict) or not set(required) <= args.keys() <= properties.keys():
         raise ValueError("Tool arguments do not match the input schema")
-    if name in tools.YAML_TOOLS and "weight" not in args:
+    if name in YAML_TOOLS and "weight" not in args:
+        try:
+            if not __package__:
+                from kge import tools
+            else:
+                from . import tools
+        except ModuleNotFoundError as error:
+            if error.name == "yaml":
+                raise ValueError(
+                    "PyYAML is required for YAML memory tools: python3 -m pip install -r .kge/requirements.txt"
+                ) from error
+            raise
         value = getattr(tools.for_root(root), name)(**args)
         return {"memory": value} if name == "kge_recall" else value
     if cx is None:

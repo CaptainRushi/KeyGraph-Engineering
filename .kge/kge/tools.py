@@ -1,19 +1,139 @@
 """Shared YAML tool entry points for the CLI, hooks and MCP."""
 
 from functools import lru_cache
+import errno
+import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import stat
 
 from . import db, distiller, recall, yaml_store
 
 YAML_TOOLS = ("kge_recall", "kge_get", "kge_compress_session", "kge_link", "kge_alias")
+MAX_SOURCE_BYTES = 8 * 1024 * 1024
+TRANSCRIPT_PROBE_BYTES = 64 * 1024
+
+
+def _open_regular_fd(path, *, max_bytes=MAX_SOURCE_BYTES):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError(f"Refusing to follow symlink: {path.name}") from error
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected a regular file: {path.name}")
+        if info.st_size > max_bytes:
+            raise ValueError(f"Source file exceeds {max_bytes} byte limit")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_regular_file(path, *, max_bytes=MAX_SOURCE_BYTES):
+    fd = _open_regular_fd(path, max_bytes=max_bytes)
+    with os.fdopen(fd, "rb") as source:
+        raw = source.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"Source file exceeds {max_bytes} byte limit")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _has_symlink_below(base, target):
+    try:
+        rel = os.path.relpath(os.path.normpath(str(target)), str(base))
+    except ValueError:
+        return True
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return True
+    current = base
+    for part in Path(rel).parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def _transcript_matches_root(fd, root):
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunk = os.read(fd, TRANSCRIPT_PROBE_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in chunk.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        candidates = [record]
+        payload = record.get("payload")
+        if isinstance(payload, dict):
+            candidates.append(payload)
+        for obj in candidates:
+            for field in ("cwd", "project", "project_path", "working_directory"):
+                value = obj.get(field)
+                if isinstance(value, str) and value:
+                    candidate = Path(value)
+                    if candidate.is_absolute():
+                        try:
+                            if candidate.resolve().is_relative_to(root):
+                                return True
+                        except (OSError, RuntimeError, ValueError):
+                            continue
+    return False
 
 
 class Tools:
     def __init__(self, root):
         self.root = Path(root).resolve()
-        self.store = yaml_store.Store(self.root / ".kge")
+        self.store = yaml_store.Store(self.root / ".kge", root=self.root)
+
+    def _read_source(self, source):
+        if isinstance(source, Path):
+            if source.is_symlink():
+                raise ValueError("Refusing to follow symlink source path")
+            return _read_regular_file(source)
+        if not isinstance(source, str):
+            raise ValueError("Expected a source path or text")
+        if "\x00" in source:
+            raise ValueError("Invalid NUL byte in source")
+        if len(source.encode("utf-8", errors="replace")) > MAX_SOURCE_BYTES:
+            raise ValueError(f"Source text exceeds {MAX_SOURCE_BYTES} byte limit")
+        if "\n" not in source and "\r" not in source and 0 < len(source) < 1024:
+            raw_path = Path(source)
+            candidate = raw_path if raw_path.is_absolute() else self.root / source
+            try:
+                exists = os.path.lexists(candidate)
+            except (OSError, ValueError):
+                exists = False
+            if exists:
+                if candidate.is_dir() and not candidate.is_symlink():
+                    return source
+                if _has_symlink_below(self.root, candidate):
+                    try:
+                        resolved = candidate.resolve()
+                    except (OSError, RuntimeError) as error:
+                        raise ValueError("Invalid source path") from error
+                    if not resolved.is_relative_to(self.root):
+                        raise ValueError("Source path must stay inside the repository")
+                    raise ValueError("Refusing to follow symlink source path")
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(self.root):
+                    raise ValueError("Source path must stay inside the repository")
+                rel = PurePosixPath(resolved.relative_to(self.root).as_posix())
+                if recall.is_secret_path(rel):
+                    raise ValueError("Refusing to read secret or internal KGE file")
+                return _read_regular_file(resolved)
+        return source
 
     def kge_recall(self, prompt, max_tokens=recall.DEFAULT_BUDGET):
         return recall.recall(self.store.load(), prompt, self.root, max_tokens)
@@ -47,17 +167,7 @@ class Tools:
     def kge_compress_session(self, session_id, source_path_or_text, *, final_message="", last_turn=False):
         if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", session_id):
             raise ValueError("Expected a session ID of up to 128 letters, digits or punctuation (._:-)")
-        source = source_path_or_text
-        if isinstance(source, Path):
-            raw = source.read_text(encoding="utf-8", errors="replace")
-        elif isinstance(source, str):
-            raw = source
-            if "\n" not in source and "\r" not in source and 0 < len(source) < 1024:
-                candidate = self.root / source
-                if candidate.is_file():
-                    raw = candidate.read_text(encoding="utf-8", errors="replace")
-        else:
-            raise ValueError("Expected a source path or text")
+        raw = self._read_source(source_path_or_text)
         keywords, aliases, timestamp, delta = distiller.distill(
             self.root, raw, final_message=final_message, last_turn=last_turn
         )
@@ -142,16 +252,33 @@ class Tools:
         return {}
 
     def _hook_source(self, path):
-        if not isinstance(path, str) or not path:
+        if not isinstance(path, str) or not path or "\x00" in path:
             return None
-        candidate = (self.root / path).resolve()
+        raw_target = Path(path) if Path(path).is_absolute() else self.root / path
+        try:
+            if not os.path.lexists(raw_target):
+                return None
+            candidate = raw_target.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
         codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
         claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve()
         allowed = (self.root, codex_home / "sessions", claude_home / "projects")
-        if candidate.suffix == ".jsonl" and any(candidate.is_relative_to(root) for root in allowed):
-            if candidate.is_file():
-                return candidate
-        return None
+        matched_root = next((base for base in allowed if candidate.is_relative_to(base)), None)
+        if matched_root is None or candidate.suffix != ".jsonl":
+            return None
+        if raw_target.is_symlink() or _has_symlink_below(matched_root, raw_target):
+            return None
+        try:
+            fd = _open_regular_fd(candidate)
+        except (OSError, ValueError):
+            return None
+        try:
+            if matched_root != self.root and not _transcript_matches_root(fd, self.root):
+                return None
+        finally:
+            os.close(fd)
+        return candidate
 
 
 def _edge(node, target, relationship):

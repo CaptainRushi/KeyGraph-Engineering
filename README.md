@@ -4,13 +4,13 @@ KGE recalls repository decisions, failed approaches, output rules, and file anch
 
 ## Setup
 
-Use Python 3.10+, Git, and PyYAML. Install the dependency in the Python environment your client uses.
+The checked-in `.codex/hooks.json` runs KGE's zero-dependency SQLite lifecycle hooks with `python3 -S` (Python 3.10+ and Git), enforcing Stop-hook contracts out of the box. To also use the optional YAML memory tools and `hook-yaml`, install PyYAML in the Python environment your client uses:
 
 ```sh
 python3 -m pip install -r .kge/requirements.txt
 ```
 
-Start Codex from the checkout and trust the project. Review the three commands in `/hooks` and confirm the `kge` server in `/mcp`. The prompt hook injects a YAML slice capped at 240 estimated tokens. The stop hook distills visible turn facts from the local transcript when available.
+Start Codex from the checkout and trust the project. Review the four SQLite hook commands in `/hooks` and confirm the `kge` server in `/mcp`. To opt into YAML hooks instead of SQLite contract hooks, replace the hook commands with `python3 .kge/kge/cli.py hook-yaml <SessionStart|UserPromptSubmit|Stop>`.
 
 For Claude Code, Gemini CLI, Cursor, VS Code, or another stdio MCP client, register a server named `kge` with command `python3` and arguments `/absolute/path/to/checkout/.kge/kge/mcp_server.py`. Use the client’s MCP config format. The server finds the checkout from the script path. A different checkout can be selected with `--root /absolute/path/to/checkout`. Agents without MCP can use the shared CLI.
 
@@ -22,13 +22,13 @@ python3 .kge/kge/cli.py kge_alias "memory packing" upgrade-kge-context-packing-a
 python3 -m unittest discover -s .kge/tests -v
 ```
 
-For a plain-text source, use visible lines such as `Decision: Preserve indexed aliases in .kge/kge/compiler.py:1`, `Failure: Short error signature`, and `Out: @keep_tests`. The compressor also accepts Codex and Claude JSONL and Git commit patches. Each keyword can link to session deltas and to other keywords using `causes`, `fixes`, `depends_on`, `part_of`, or `breaks`.
+For a plain-text source, use visible lines such as `Decision: Preserve indexed aliases in .kge/kge/compiler.py:1`, `Failure: Short error signature`, and `Out: @keep_tests`. The compressor also accepts Codex and Claude JSONL and Git commit patches. String file paths passed to `kge_compress_session` must stay inside the repository without symlinks or secret/internal paths; use `-` on stdin to pipe external content. Each keyword can link to session deltas and to other keywords using `causes`, `fixes`, `depends_on`, `part_of`, or `breaks`.
 
-Recall reads the hot YAML dictionary and hashes up to five referenced worktree files. It marks changed or missing hashed files with `stale: true`. Above 400 keywords, entries scoring below 0.30 move to the cold archive. Use `kge_get` to retrieve a cold keyword explicitly. Both YAML files are local and ignored by Git.
+Recall reads the hot YAML dictionary and hashes up to five referenced non-secret worktree files. It marks changed or missing hashed files with `stale: true` and escapes control tokens on render. Above 400 keywords, entries scoring below 0.30 (and then lowest-score/oldest entries) move to the cold archive. Use `kge_get` to retrieve a cold keyword explicitly. Both YAML files are local and ignored by Git.
 
 ## SQLite commands
 
-The existing SQLite store supports `kge_pin`, `kge_expand`, `kge_expand_many`, `kge_learn_alias`, and `kge_session_close`. Pass `weight` to `kge_link` to link SQLite pins. The CLI still supports `stats`, `cochange`, `daemon`, `check`, and `import-graphify`. To use SQLite hooks for contract verification, register the corresponding CLI commands `hook-session-start`, `hook-pre-prompt`, `hook-post-tool`, and `hook-stop` as the lifecycle hooks. The checked-in configuration selects YAML hooks.
+The existing SQLite store requires no third-party packages and supports `kge_pin`, `kge_expand`, `kge_expand_many`, `kge_learn_alias`, and `kge_session_close`. Pass `weight` to `kge_link` to link SQLite pins. The CLI still supports `stats`, `cochange`, `daemon`, `check`, `import-graphify`, and the default lifecycle hooks `hook-session-start`, `hook-pre-prompt`, `hook-post-tool`, and `hook-stop`.
 
 ## SQLite hook lifecycle
 

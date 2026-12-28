@@ -2,12 +2,11 @@
 
 from collections import deque
 from hashlib import sha1
-from math import ceil
 from pathlib import PurePosixPath
 import re
 import stat
 
-from . import yaml_store
+from . import db, packer, yaml_store
 
 DEFAULT_BUDGET = 240
 MAX_BUDGET = 4096
@@ -15,6 +14,34 @@ MAX_RESULTS = 5
 TOKEN = re.compile(r"[\w]+(?:[-.:/][\w]+)*")
 WORD = re.compile(r"[^\W_]+")
 IGNORED = frozenset("a an and are for from how i in is it of on or the to use was with".split())
+SECRET_NAMES = frozenset({
+    ".env", ".netrc", ".npmrc", ".pypirc", "credentials", "credentials.json",
+    "id_dsa", "id_ecdsa",
+})
+SECRET_PREFIXES = (".env.", "id_rsa", "id_ed25519")
+SECRET_SUFFIXES = (
+    ".jsonl", ".sqlite", ".sqlite-wal", ".sqlite-shm",
+    ".pem", ".key", ".p12", ".pfx", ".keystore", ".kdbx",
+)
+KGE_INTERNAL = frozenset({"memory.yaml", "archive.yaml", "memory.lock", "hook.sock"})
+
+
+def is_secret_path(path):
+    relative = path if isinstance(path, PurePosixPath) else PurePosixPath(str(path).replace("\\", "/"))
+    if not relative.parts:
+        return False
+    if relative.parts[0] == ".git":
+        return True
+    name = relative.name.casefold()
+    if name in SECRET_NAMES or name.startswith(SECRET_PREFIXES):
+        return True
+    if relative.suffix.casefold() in SECRET_SUFFIXES or name.endswith((".sqlite-wal", ".sqlite-shm")):
+        return True
+    if relative.parts[0] == ".kge" and (
+        name.startswith("memory.sqlite") or name in KGE_INTERNAL or name.endswith(".tmp")
+    ):
+        return True
+    return False
 
 
 def normalize(text):
@@ -27,18 +54,17 @@ def slug(text):
 
 def file_path(root, where):
     relative = PurePosixPath(where.split(":", 1)[0])
-    if (relative.is_absolute() or not relative.parts or ".." in relative.parts or
-            relative.parts[0] == ".git" or relative.suffix in (".jsonl", ".sqlite") or
-            (relative.parts[0] == ".kge" and relative.name in (
-                "memory.yaml", "archive.yaml", "memory.lock", "memory.yaml.tmp", "archive.yaml.tmp"
-            ))):
+    if relative.is_absolute() or not relative.parts or ".." in relative.parts or is_secret_path(relative):
         return None
     try:
-        path = (root / relative).resolve()
-        if (path.is_relative_to(root) and path.suffix not in (".jsonl", ".sqlite") and
-                not path.is_relative_to(root / ".git") and
-                path not in (root / ".kge" / "memory.yaml", root / ".kge" / "archive.yaml") and
-                stat.S_ISREG(path.stat().st_mode)):
+        current = root
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                return None
+        path = current.resolve()
+        resolved_rel = PurePosixPath(path.relative_to(root).as_posix())
+        if not is_secret_path(resolved_rel) and stat.S_ISREG(path.lstat().st_mode):
             return path
     except (OSError, ValueError, RuntimeError):
         pass
@@ -60,7 +86,7 @@ def file_hash(root, where):
 
 
 def estimated_tokens(text):
-    return ceil(len(text) / 3.6)
+    return packer.est_tokens(text)
 
 
 def _trigrams(text):
@@ -137,10 +163,13 @@ def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET):
         raise ValueError("Expected a text prompt")
     if type(max_tokens) is not int or not 1 <= max_tokens <= MAX_BUDGET:
         raise ValueError(f"Expected max_tokens between 1 and {MAX_BUDGET}")
+    empty = "{}"
+    if max_tokens < estimated_tokens(empty):
+        return ""
     keywords, sessions = memory["keywords"], memory["sessions"]
     found = _traverse(keywords, _match(memory, prompt))
     if not found:
-        return "{}"
+        return empty
 
     packet = {"keywords": {}}
     hashes = {}
@@ -151,7 +180,7 @@ def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET):
     for key in found:
         node = keywords[key]
         where = node.get("where", "")
-        entry = {"where": where} if where else {}
+        entry = {"where": packer.safe_path(where)} if where else {}
         if where and node.get("hash"):
             filename = where.split(":", 1)[0]
             if filename not in hashes:
@@ -165,13 +194,42 @@ def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET):
     for field in ("out", "ok", "fail", "links"):
         for key, entry in packet["keywords"].items():
             value = keywords[key].get(field)
-            if value:
-                entry[field] = value
-                if not fits():
-                    del entry[field]
+            if not value:
+                continue
+            if field in ("ok", "fail"):
+                value = packer.safe_field(value)
+                if not value:
+                    continue
+            elif field == "out":
+                cleaned = []
+                for token in value:
+                    try:
+                        cleaned.extend(db.directives([token]))
+                    except ValueError:
+                        continue
+                value = cleaned
+                if not value:
+                    continue
+            elif field == "links":
+                cleaned = {}
+                for rel, targets in value.items():
+                    if rel not in db.RELATIONS:
+                        continue
+                    safe_targets = [target for target in targets if not packer.FIELD_CONTROL.search(target)]
+                    if safe_targets:
+                        cleaned[rel] = safe_targets
+                value = cleaned
+                if not value:
+                    continue
+            entry[field] = value
+            if not fits():
+                del entry[field]
     for key, entry in packet["keywords"].items():
         for sid in keywords[key].get("sessions", ()):
             delta = sessions.get(sid, {}).get("delta")
+            if not delta:
+                continue
+            delta = packer.safe_field(delta)
             if not delta:
                 continue
             deltas = packet.setdefault("sessions", {})
@@ -188,4 +246,4 @@ def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET):
                 if not pointers:
                     del entry["sessions"]
                 break
-    return yaml_store.dump(packet, compact=True) if packet["keywords"] else "{}"
+    return yaml_store.dump(packet, compact=True) if packet["keywords"] else empty
