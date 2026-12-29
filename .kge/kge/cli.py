@@ -773,7 +773,17 @@ def yaml_main(default_root=None):
             if not result:
                 memory = client._all_memory()
                 query = options["keyword"].casefold().strip().removeprefix("#")
-                suggestions = difflib.get_close_matches(query, sorted(memory["keywords"]), n=3, cutoff=0.4)
+                candidates = set(memory["keywords"]) | set(memory["aliases"])
+                database = client.root / ".kge" / "memory.sqlite"
+                if database.is_file() and not database.is_symlink():
+                    try:
+                        with closing(client._connect_readonly(database)) as cx:
+                            candidates.update(
+                                row["slug"] for row in cx.execute("SELECT slug FROM nodes WHERE slug NOT LIKE 'hint:%'")
+                            )
+                    except sqlite3.Error:
+                        pass
+                suggestions = difflib.get_close_matches(query, sorted(candidates), n=3, cutoff=0.4)
                 hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
                 print(f"KGE: Unknown keyword {options['keyword']!r}.{hint}", file=sys.stderr)
                 return 1
@@ -836,15 +846,17 @@ def daemon_main(root, idle):
     signal.signal(signal.SIGTERM, shutdown)
     accepted = []
     applied = []
-    # Pre-warm a cached local embedding model once so subsequent prompt hooks stay fast.
-    try:
-        from . import embeddings
-
-        embeddings.get_backend(root, allow_download=False, allow_load=True)
-    except (OSError, ValueError, RuntimeError, ImportError):
-        pass
     try:
         with closing(db.connect(root)) as cx:
+            # Pre-warm a cached local embedding model only when embeddings are actually indexed.
+            try:
+                has_embeddings = cx.execute("SELECT 1 FROM memory_embeddings LIMIT 1").fetchone()
+                if has_embeddings:
+                    from . import embeddings
+
+                    embeddings.get_backend(root, allow_download=False, allow_load=True)
+            except (OSError, ValueError, RuntimeError, ImportError, sqlite3.Error):
+                pass
             def handle(command, cap, window, start, event):
                 accepted.clear()
                 applied.clear()

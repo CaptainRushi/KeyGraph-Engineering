@@ -412,5 +412,237 @@ class LabelsAndKeywordsTests(unittest.TestCase):
         self.assertLessEqual(fps, 1, f"Expected <=1/6 negative false positives, got {fps}/6")
 
 
+class BugFixRegressionsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory(prefix="kge-v22-bugfix-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.client = tools.Tools(self.root)
+
+    def test_label_validation_and_inline_filter_boundaries(self):
+        self.assertFalse(labels.is_valid_label_list(["security", "security"]))
+        self.assertTrue(labels.is_valid_label_list(["billing", "security"]))
+        cleaned, extracted = labels.extract_filters("check (label:security,billing) and tag:pdf!")
+        self.assertEqual(extracted, ("security", "billing", "pdf"))
+        for tag in ("security", "billing", "pdf"):
+            self.assertNotIn(tag, cleaned)
+
+    def test_model_cache_boundary_and_vector_finiteness(self):
+        import os
+
+        cache = self.root / "fastembed_cache"
+        model_dir = cache / "models--Qdrant--bge-small-en-v1.5-onnx-Q"
+        model_dir.mkdir(parents=True)
+        (model_dir / "model.onnx").write_bytes(b"fake")
+        with patch.dict(os.environ, {"FASTEMBED_CACHE_PATH": str(cache)}):
+            self.assertTrue(embeddings.is_model_cached("BAAI/bge-small-en-v1.5"))
+            self.assertFalse(embeddings.is_model_cached("BAAI/bge-small-en"))
+
+        for bad_vec in ([float("nan"), 1.0], [float("inf"), 0.0], [float("-inf"), 0.0]):
+            with self.assertRaises(ValueError):
+                embeddings.pack_vector(bad_vec)
+
+    def test_openai_url_and_response_validation(self):
+        for bad_url in ("file:///etc/passwd", "http://api.openai.com/v1/embeddings", "ftp://example.com/emb"):
+            with self.assertRaises(ValueError):
+                embeddings.OpenAICompatBackend("m", url=bad_url, api_key="dummy")
+        local = embeddings.OpenAICompatBackend("m", url="http://127.0.0.1:8080/v1/embeddings", api_key="dummy")
+        self.assertEqual(local.url, "http://127.0.0.1:8080/v1/embeddings")
+
+        class FakeResp:
+            def __init__(self, payload):
+                self._b = json.dumps(payload).encode()
+
+            def read(self):
+                return self._b
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+        backend = embeddings.OpenAICompatBackend("m", url="https://example.com/v1/embeddings", api_key="dummy")
+        bad_payloads = (
+            {"data": []},
+            {"data": [{"index": 0, "embedding": [1.0]}, {"index": 1, "embedding": [1.0, 2.0]}]},
+            {"data": [{"embedding": [1.0, 2.0]}, {"embedding": [1.0, 2.0]}]},
+            {"data": [None, None]},
+            {"data": [{"index": True, "embedding": [1.0]}, {"index": 1, "embedding": [1.0]}]},
+            {"data": [{"index": 0, "embedding": "nope"}, {"index": 1, "embedding": [1.0]}]},
+        )
+        for payload in bad_payloads:
+            with patch("urllib.request.urlopen", return_value=FakeResp(payload)):
+                with self.assertRaises(ValueError):
+                    backend.embed_documents(["a", "b"])
+
+    def test_kge_save_and_compress_prioritize_explicit_labels_at_max(self):
+        (self.root / "a.py").write_text("x = 1\n", encoding="utf-8")
+        self.client.kge_save("overflow-kw", ok="initial", where="a.py:1", labels_list=["l1", "l2", "l3", "l4", "l5", "l6"])
+        saved = self.client.kge_save("overflow-kw", ok="updated", labels_list=["exp-a", "exp-b", "exp-c"])
+        self.assertEqual(len(saved["labels"]), labels.MAX_LABELS)
+        for tag in ("exp-a", "exp-b", "exp-c"):
+            self.assertIn(tag, saved["labels"])
+
+        self.client.kge_compress_session(
+            "s-overflow",
+            "Decision: Keep new explicit tags in a.py:1\n",
+            keyword="overflow-kw",
+            labels=["new-x", "new-y", "new-z"],
+        )
+        got = self.client.kge_get("overflow-kw")["labels"]
+        self.assertEqual(len(got), labels.MAX_LABELS)
+        for tag in ("new-x", "new-y", "new-z"):
+            self.assertIn(tag, got)
+
+    def test_long_prompt_tail_mention_pointer_order_and_contract_directives(self):
+        self.client.kge_save("tail-kw", ok="Keep tail anchor intact.", fail="Never drop tail.")
+        long_prompt = ("filler words " * 800) + " please check #tail-kw"
+        self.assertGreater(len(long_prompt), 8192)
+        out = self.client.kge_recall(long_prompt, use_semantic=False)
+        self.assertIn("tail-kw", out)
+
+        mem = {
+            "keywords": {
+                "ptr-first": {"where": "a.py:1", "ok": "", "fail": "", "labels": []},
+                "note-second": {"where": "b.py:2", "ok": "Use this note.", "fail": "Avoid bad.", "labels": []},
+            },
+            "aliases": {},
+            "sessions": [],
+        }
+        ordered = recall.recall(mem, "Check #ptr-first then #note-second", self.root, max_tokens=240)
+        self.assertLess(ordered.index("ptr-first"), ordered.index("note-second"))
+
+        self.client.kge_save("keep_tests", ok="Should not trigger on directive.")
+        self.client.kge_save("real-kw", ok="Real trigger note.")
+        res = self.client.hook(
+            {"hook_event_name": "BeforeAgent", "prompt": "@keep_tests check #real-kw"},
+            "UserPromptSubmit",
+        )
+        self.assertEqual(res["hookSpecificOutput"]["hookEventName"], "BeforeAgent")
+        self.assertIn("real-kw", res["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("keep_tests", res["hookSpecificOutput"]["additionalContext"])
+
+        self.client.hook(
+            {
+                "hook_event_name": "AfterAgent",
+                "session_id": "gem-after",
+                "prompt_response": "Decision: Parse Gemini prompt_response.\nAvoid: Dropping prompt_response.",
+            },
+            "Stop",
+        )
+        recalled = self.client.kge_recall("Gemini prompt_response", use_semantic=False)
+        self.assertIn("prompt_response", recalled)
+
+    def test_v5_readonly_pins_semantic_status_and_label_prefilter(self):
+        import os
+        import sqlite3
+
+        (self.root / "legacy.py").write_text("legacy = True\n", encoding="utf-8")
+        mcp_server.call_tool(None, self.root, "kge_pin", {
+            "slug": "legacy-pin",
+            "where_ref": "legacy.py:1",
+            "ok_note": "Keep legacy behavior.",
+            "fail_note": "Do not break v5.",
+            "score": 0.9,
+        })
+        db_path = self.root / ".kge" / "memory.sqlite"
+        with closing(sqlite3.connect(db_path)) as cx:
+            cx.execute("ALTER TABLE nodes DROP COLUMN labels")
+            cx.execute("DROP TABLE memory_embeddings")
+            cx.execute("PRAGMA user_version = 5")
+            cx.commit()
+
+        self.assertIn("legacy-pin", self.client.kge_recall("check legacy-pin", use_semantic=False))
+        self.assertIn("legacy-pin", self.client.kge_directory())
+        self.assertEqual(self.client.kge_get("legacy-pin")["ok"], "Keep legacy behavior.")
+        with patch.dict(os.environ, {"KGE_SEMANTIC_BACKEND": "openai", "KGE_EMBED_API_KEY": "", "OPENAI_API_KEY": ""}):
+            st = self.client.kge_semantic_status()
+            self.assertEqual(st["state"], "missing_api_key")
+            self.assertEqual(st["total_items"], 1)
+        self.assertEqual(onboarding._semantic_report(self.root)["total_items"], 1)
+        self.assertIsInstance(self.client.kge_labels(), dict)
+        with closing(sqlite3.connect(db_path)) as cx:
+            self.assertEqual(cx.execute("PRAGMA user_version").fetchone()[0], 5)
+            tbl = cx.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='memory_embeddings'"
+            ).fetchone()
+            self.assertIsNone(tbl)
+
+        pins = {
+            "sec-pin": {"where": "s.py:1", "ok": "Sec pin.", "fail": "", "labels": ["security"]},
+            "ui-pin": {"where": "u.py:1", "ok": "UI pin.", "fail": "", "labels": ["ui"]},
+        }
+        filtered = recall.recall({"keywords": {}, "aliases": {}, "sessions": []}, "label:security check", self.root, pins=pins)
+        self.assertIn("sec-pin", filtered)
+        self.assertNotIn("ui-pin", filtered)
+
+    def test_inline_label_prefilter_hint_exclusion_alias_sync_show_and_mcp_symlink(self):
+        import contextlib
+        import io
+        from kge import cli
+
+        with closing(db.connect(self.root)) as cx:
+            cx.execute(
+                "INSERT INTO nodes (slug, tier, score, ok_note, labels, last_hit_turn, updated_at) "
+                "VALUES ('hint:foo', 2, 0.5, 'hint', '[\"security\"]', 0, 1.0)"
+            )
+            cx.commit()
+        self.client.kge_save("sec-kw", ok="Validate CSRF.", labels_list=["security"])
+        self.client.kge_save("ui-kw", ok="Center modal.", labels_list=["ui"])
+        self.assertEqual(self.client.kge_labels()["labels"]["security"]["sqlite"], 0)
+
+        seen = {}
+
+        def fake_sem(prompt, *, allowed_keys=None, **kw):
+            seen["allowed"] = allowed_keys
+            return []
+
+        with patch.object(self.client, "_semantic_hits", side_effect=fake_sem):
+            self.client.kge_recall("check modal label:security", use_semantic=True)
+        self.assertEqual(seen["allowed"], {"sec-kw"})
+
+        # Alias displacement syncs embeddings for both old and new owners.
+        self.client.kge_save("owner-a", ok="A note.", aliases=["shared phrase"])
+        calls = []
+        with patch.object(self.client, "_sync_embedding", side_effect=lambda k, n, a: calls.append((k, list(a)))):
+            self.client.kge_save("owner-b", ok="B note.", aliases=["shared phrase"])
+        self.assertIn(("owner-b", ["shared phrase"]), calls)
+        self.assertIn(("owner-a", []), calls)
+        calls.clear()
+        with patch.object(self.client, "_sync_embedding", side_effect=lambda k, n, a: calls.append((k, list(a)))):
+            self.client.kge_alias("shared phrase", "owner-a")
+        self.assertIn(("owner-a", ["shared phrase"]), calls)
+        self.assertIn(("owner-b", []), calls)
+
+        # CLI show suggests aliases and SQLite pin slugs.
+        (self.root / "p.py").write_text("x = 1\n", encoding="utf-8")
+        mcp_server.call_tool(None, self.root, "kge_pin", {
+            "slug": "sqlite-guard", "where_ref": "p.py:1", "ok_note": "Guard pin.", "score": 0.9,
+        })
+        self.client.kge_save("pdf-font", ok="Embed full.", aliases=["blank-glyphs"])
+        for typo, expected in (("sqlite-gaurd", "sqlite-guard"), ("blank-glyfs", "blank-glyphs")):
+            err = io.StringIO()
+            with patch.object(sys, "argv", ["kge", "show", typo, "--root", str(self.root)]):
+                with contextlib.redirect_stderr(err):
+                    rc = cli.yaml_main(self.root)
+            self.assertEqual(rc, 1)
+            self.assertIn(expected, err.getvalue())
+
+        # MCP resources/read returns JSON-RPC error on symlinked memory.yaml instead of crashing.
+        sym_root = self.root / "sym"
+        (sym_root / ".kge").mkdir(parents=True)
+        outside = self.root / "outside.yaml"
+        outside.write_text("version: kge-dict-v2\nkeywords: {}\naliases: {}\nsessions: []\n", encoding="utf-8")
+        (sym_root / ".kge" / "memory.yaml").symlink_to(outside)
+        with closing(db.connect(sym_root)) as cx:
+            resp = mcp_server.dispatch(
+                cx, sym_root,
+                {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "kge://keywords"}},
+            )
+        self.assertEqual(resp["error"]["code"], -32603)
+
+
 if __name__ == "__main__":
     unittest.main()

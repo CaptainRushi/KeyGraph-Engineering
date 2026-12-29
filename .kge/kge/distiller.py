@@ -378,7 +378,10 @@ def _nodes(root, facts, *, keyword=None, explicit_labels=None):
             node["score"] = max(node["score"], previous.get("score", 0))
             node["links"] = previous.get("links", {})
             node["out"] = list(dict.fromkeys([*node["out"], *previous.get("out", ())]))
-            merged_labels = sorted({*previous.get("labels", ()), *node.get("labels", ())})[:labels.MAX_LABELS]
+            if cleaned_explicit:
+                merged_labels = sorted(list(dict.fromkeys([*cleaned_explicit, *previous.get("labels", ())]))[:labels.MAX_LABELS])
+            else:
+                merged_labels = sorted({*previous.get("labels", ()), *node.get("labels", ())})[:labels.MAX_LABELS]
             if merged_labels:
                 node["labels"] = merged_labels
             keywords[key] = node

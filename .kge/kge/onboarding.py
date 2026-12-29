@@ -116,19 +116,9 @@ def configuration(client, root, source_root, shell):
 
 
 def _semantic_report(root):
-    from . import db, semantic_index, yaml_store
+    from . import tools
 
-    store = yaml_store.Store(root / ".kge", root=root)
-    hot, cold = store.load(), store.load(archive=True)
-    memory = {section: cold[section] | hot[section] for section in yaml_store.SECTIONS}
-    database = root / ".kge" / "memory.sqlite"
-    if database.is_file() and not database.is_symlink():
-        try:
-            with closing(db.connect(root)) as cx:
-                return semantic_index.status(cx, root, memory)
-        except sqlite3.Error:
-            pass
-    return semantic_index.status(None, root, memory)
+    return tools.for_root(root).kge_semantic_status()
 
 
 def doctor(root):

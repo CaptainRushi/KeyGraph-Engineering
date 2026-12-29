@@ -194,7 +194,6 @@ def status(cx, root, memory: dict, *, pins: dict | None = None) -> dict:
     indexed_rows: dict[tuple[str, str], tuple[str, int]] = {}
     if cx is not None and model_id:
         try:
-            ensure_table(cx)
             for row in cx.execute(
                 "SELECT source, item_key, text_hash, dims FROM memory_embeddings WHERE model_id=?",
                 (model_id,),
@@ -223,6 +222,15 @@ def status(cx, root, memory: dict, *, pins: dict | None = None) -> dict:
             state = "cold-only"
         else:
             state = "not_downloaded"
+    elif backend == "openai":
+        import os
+
+        if embeddings.is_warm(backend, model_id):
+            state = "warm-ready"
+        elif not (os.environ.get("KGE_EMBED_API_KEY") or os.environ.get("OPENAI_API_KEY")):
+            state = "missing_api_key"
+        else:
+            state = "configured"
     elif embeddings.is_warm(backend, model_id):
         state = "warm-ready"
     else:

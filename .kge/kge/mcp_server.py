@@ -68,7 +68,8 @@ TOOLS = {
                   ("keyword", "action", "labels")),
     "kge_labels": ("List all labels with hot, archived, and SQLite counts.", {}, ()),
     "kge_reindex": ("Incrementally build or refresh semantic embeddings in SQLite.",
-                    {"backend": TEXT, "model": TEXT, "allow_download": {"type": "boolean"}}, ()),
+                    {"backend": {"enum": ["auto", "fastembed", "ollama", "openai", "none"]},
+                     "model": TEXT, "allow_download": {"type": "boolean"}}, ()),
     "kge_compress_session": ("Distill a coding transcript, Git patch, Markdown decision log, or labeled facts.",
                              {"session_id": TEXT, "source_path_or_text": TEXT,
                               "keyword": TEXT, "labels": STR_LIST},
@@ -286,6 +287,8 @@ def dispatch(cx, root, request):
             if error.name == "yaml":
                 return rpc_error(request_id, -32603, "PyYAML is required for kge://keywords")
             raise
+        except (OSError, ValueError, sqlite3.Error) as error:
+            return rpc_error(request_id, -32603, str(error))
         result = {"contents": [{"uri": uri, "mimeType": "text/plain", "text": text}]}
     elif method == "tools/call":
         name = params.get("name")

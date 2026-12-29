@@ -265,17 +265,20 @@ class Tools:
                             pass
                     if want_sem:
                         try:
-                            allowed = None
-                            if labels:
-                                from . import labels as label_mod
+                            from . import labels as label_mod
 
-                                req = label_mod.clean_labels(labels, strict=False)
+                            allowed = None
+                            bounded = prompt if len(prompt) <= 8192 else prompt[:4096] + "\n" + prompt[-4096:]
+                            _, inline_req = label_mod.extract_filters(bounded)
+                            explicit_req = tuple(label_mod.clean_labels(labels, strict=False)) if labels else ()
+                            req = tuple(dict.fromkeys((*inline_req, *explicit_req)))
+                            if req:
                                 allowed = {
                                     key for key, node in memory["keywords"].items()
                                     if label_mod.matches(node.get("labels", ()), req, match_all=match_all)
                                 }
                             semantic_hits = self._semantic_hits(
-                                prompt,
+                                bounded,
                                 allowed_keys=allowed,
                                 allow_load=bool(allow_semantic_load or use_semantic),
                                 min_cosine=min_cosine,
@@ -303,7 +306,7 @@ class Tools:
             database = self.root / ".kge" / "memory.sqlite"
             if not database.is_file() or database.is_symlink():
                 return {}
-            with closing(db.connect(self.root)) as conn:
+            with closing(self._connect_readonly(database)) as conn:
                 return self._recall_pins(prompt, cx=conn)
         scope = db.branch(self.root)
         compiled = compiler.compile_prompt(cx, prompt, scope, record_hits=False)
@@ -311,13 +314,17 @@ class Tools:
         pin_labels = {}
         if keywords:
             placeholders = ",".join("?" for _ in keywords)
-            for row in cx.execute(f"SELECT slug, labels FROM nodes WHERE slug IN ({placeholders})", keywords):
-                try:
-                    parsed = json.loads(row["labels"]) if row["labels"] else []
-                    if isinstance(parsed, list) and parsed:
-                        pin_labels[row["slug"]] = parsed
-                except ValueError:
-                    pass
+            try:
+                for row in cx.execute(f"SELECT slug, labels FROM nodes WHERE slug IN ({placeholders})", keywords):
+                    try:
+                        parsed = json.loads(row["labels"]) if row["labels"] else []
+                        if isinstance(parsed, list) and parsed:
+                            pin_labels[row["slug"]] = parsed
+                    except ValueError:
+                        pass
+            except sqlite3.OperationalError:
+                # Schema v5 databases do not have the optional labels column yet.
+                pass
         return {
             node.slug: {
                 "where": node.where_ref,
@@ -331,6 +338,39 @@ class Tools:
             for node in graph.activate(cx, self.root, keywords, scope=scope, read_only=True)
             if not node.slug.startswith("hint:")
         }
+
+    def _load_pins_for_index(self, cx):
+        pins = {}
+        try:
+            rows = cx.execute(
+                "SELECT slug, where_ref, ok_note, fail_note, labels, archive FROM nodes WHERE slug NOT LIKE 'hint:%'"
+            ).fetchall()
+            has_labels = True
+        except sqlite3.OperationalError:
+            try:
+                rows = cx.execute(
+                    "SELECT slug, where_ref, ok_note, fail_note, archive FROM nodes WHERE slug NOT LIKE 'hint:%'"
+                ).fetchall()
+                has_labels = False
+            except sqlite3.Error:
+                return {}
+        for row in rows:
+            ok_note, fail_note = db.notes(row)
+            pin_labels = []
+            if has_labels and row["labels"]:
+                try:
+                    parsed = json.loads(row["labels"])
+                    if isinstance(parsed, list):
+                        pin_labels = parsed
+                except ValueError:
+                    pass
+            pins[row["slug"]] = {
+                "where": row["where_ref"],
+                "ok": ok_note,
+                "fail": fail_note,
+                "labels": pin_labels,
+            }
+        return pins
 
     def kge_get(self, keyword):
         if not isinstance(keyword, str):
@@ -371,7 +411,7 @@ class Tools:
         if not database.is_file() or database.is_symlink():
             return {}
         scope = db.branch(self.root)
-        with closing(db.connect(self.root)) as cx:
+        with closing(self._connect_readonly(database)) as cx:
             alias = cx.execute("""
                 SELECT target FROM aliases WHERE phrase=? AND kind='kw' AND scope IN ('*',?)
                 ORDER BY scope=? DESC LIMIT 1
@@ -382,14 +422,17 @@ class Tools:
             except ValueError:
                 return {}
             pin_labels = []
-            row = cx.execute("SELECT labels FROM nodes WHERE slug=?", (node.slug,)).fetchone()
-            if row and row["labels"]:
-                try:
-                    parsed = json.loads(row["labels"])
-                    if isinstance(parsed, list):
-                        pin_labels = parsed
-                except ValueError:
-                    pass
+            try:
+                row = cx.execute("SELECT labels FROM nodes WHERE slug=?", (node.slug,)).fetchone()
+                if row and row["labels"]:
+                    try:
+                        parsed = json.loads(row["labels"])
+                        if isinstance(parsed, list):
+                            pin_labels = parsed
+                    except ValueError:
+                        pass
+            except sqlite3.OperationalError:
+                pass
         if node.slug.startswith("hint:"):
             return {}
         return {
@@ -466,12 +509,15 @@ class Tools:
                 if norm_phrase:
                     alias_phrases.append(norm_phrase)
 
+        displaced_owners = {}
         with self.store.edit() as (hot, cold):
             previous = hot["keywords"].get(key) or cold["keywords"].get(key, {})
             if replace_labels:
                 node_labels = explicit_tags
             elif explicit_tags:
-                node_labels = labels.clean_labels([*previous.get("labels", ()), *explicit_tags])
+                # Prioritize explicit user labels before preserving existing tags up to MAX_LABELS.
+                merged = list(dict.fromkeys([*explicit_tags, *previous.get("labels", ())]))[:labels.MAX_LABELS]
+                node_labels = sorted(merged)
             else:
                 inferred = labels.auto_label(where=norm_where or previous.get("where", ""), ok=clean_ok, fail=clean_fail)
                 node_labels = labels.clean_labels([*previous.get("labels", ()), *inferred], strict=False)
@@ -498,10 +544,22 @@ class Tools:
             distiller.retain_notes(node, previous)
             hot["keywords"][key] = node
             for phrase in alias_phrases:
+                old_owner = hot["aliases"].get(phrase) or cold["aliases"].get(phrase)
+                if old_owner and old_owner != key:
+                    old_node = hot["keywords"].get(old_owner) or cold["keywords"].get(old_owner)
+                    if old_node is not None:
+                        displaced_owners[old_owner] = dict(old_node)
                 hot["aliases"][phrase] = key
-            saved_aliases = [phrase for phrase, target in (cold["aliases"] | hot["aliases"]).items() if target == key]
+            all_aliases = cold["aliases"] | hot["aliases"]
+            saved_aliases = [phrase for phrase, target in all_aliases.items() if target == key]
+            displaced_aliases = {
+                owner: [phrase for phrase, target in all_aliases.items() if target == owner]
+                for owner in displaced_owners
+            }
 
         self._sync_embedding(key, node, saved_aliases)
+        for owner, owner_node in displaced_owners.items():
+            self._sync_embedding(owner, owner_node, displaced_aliases[owner])
         return {
             "keyword": key,
             "where": node["where"],
@@ -561,8 +619,10 @@ class Tools:
         database = self.root / ".kge" / "memory.sqlite"
         if database.is_file() and not database.is_symlink():
             try:
-                with closing(db.connect(self.root)) as cx:
-                    for row in cx.execute("SELECT labels FROM nodes WHERE labels <> '[]' AND labels <> ''"):
+                with closing(self._connect_readonly(database)) as cx:
+                    for row in cx.execute(
+                        "SELECT labels FROM nodes WHERE slug NOT LIKE 'hint:%' AND labels <> '[]' AND labels <> ''"
+                    ):
                         try:
                             for tag in json.loads(row["labels"]):
                                 bump(tag, "sqlite")
@@ -586,19 +646,7 @@ class Tools:
             chosen, model_id = embeddings.configured(self.root, backend=backend, model=model)
             raise ValueError(f"Semantic backend {chosen!r} ({model_id or 'none'}) is unavailable or disabled")
         with closing(db.connect(self.root)) as cx:
-            pins = {}
-            for row in cx.execute("SELECT slug, where_ref, ok_note, fail_note, labels, archive FROM nodes WHERE slug NOT LIKE 'hint:%'"):
-                ok_note, fail_note = db.notes(row)
-                try:
-                    pin_labels = json.loads(row["labels"]) if row["labels"] else []
-                except ValueError:
-                    pin_labels = []
-                pins[row["slug"]] = {
-                    "where": row["where_ref"],
-                    "ok": ok_note,
-                    "fail": fail_note,
-                    "labels": pin_labels,
-                }
+            pins = self._load_pins_for_index(cx)
             return semantic_index.reindex(cx, memory, embedder, pins=pins)
 
     def kge_semantic_status(self):
@@ -608,8 +656,9 @@ class Tools:
         database = self.root / ".kge" / "memory.sqlite"
         if database.is_file() and not database.is_symlink():
             try:
-                with closing(db.connect(self.root)) as cx:
-                    return semantic_index.status(cx, self.root, memory)
+                with closing(self._connect_readonly(database)) as cx:
+                    pins = self._load_pins_for_index(cx)
+                    return semantic_index.status(cx, self.root, memory, pins=pins)
             except sqlite3.Error:
                 pass
         return semantic_index.status(None, self.root, memory)
@@ -627,19 +676,28 @@ class Tools:
         database = self.root / ".kge" / "memory.sqlite"
         if database.is_file() and not database.is_symlink():
             try:
-                with closing(db.connect(self.root)) as cx:
+                with closing(self._connect_readonly(database)) as cx:
                     scope = db.branch(self.root)
                     for row in db.anchors(cx, scope):
                         slug = row["slug"]
                         if slug in hot["keywords"]:
                             continue
-                        info = cx.execute("SELECT where_ref, labels FROM nodes WHERE slug=?", (slug,)).fetchone()
+                        try:
+                            info = cx.execute("SELECT where_ref, labels FROM nodes WHERE slug=?", (slug,)).fetchone()
+                            has_labels = True
+                        except sqlite3.OperationalError:
+                            info = cx.execute("SELECT where_ref FROM nodes WHERE slug=?", (slug,)).fetchone()
+                            has_labels = False
                         if info is None:
                             continue
-                        try:
-                            lbls = json.loads(info["labels"]) if info["labels"] else []
-                        except ValueError:
-                            lbls = []
+                        lbls = []
+                        if has_labels and info["labels"]:
+                            try:
+                                parsed = json.loads(info["labels"])
+                                if isinstance(parsed, list):
+                                    lbls = parsed
+                            except ValueError:
+                                pass
                         tag_part = f" [{','.join(lbls)}]" if lbls else ""
                         where_part = f" -> {info['where_ref']}" if info["where_ref"] else ""
                         lines.append(f"{slug}{tag_part}{where_part} (sqlite)")
@@ -708,9 +766,9 @@ class Tools:
                         _edge(node, target, relationship)
                 node["out"] = list(dict.fromkeys([*node["out"], *previous.get("out", ())]))
                 node["score"] = max(node["score"], previous.get("score", 0))
-                merged_labels = sorted({*previous.get("labels", ()), *node.get("labels", ())})[:labels.MAX_LABELS]
+                merged_labels = list(dict.fromkeys([*node.get("labels", ()), *previous.get("labels", ())]))[:labels.MAX_LABELS]
                 if merged_labels:
-                    node["labels"] = merged_labels
+                    node["labels"] = sorted(merged_labels)
                 distiller.retain_notes(node, previous)
                 if not node["where"]:
                     for field in ("where", "hash", "line_hash", "window_hash"):
@@ -749,10 +807,23 @@ class Tools:
         keyword = db.slug_id(keyword)
         if not phrase:
             raise ValueError("Expected a visible phrase")
+        old_owner = None
+        old_node = None
         with self.store.edit() as (hot, cold):
             if keyword not in hot["keywords"] and keyword not in cold["keywords"]:
                 raise ValueError("Unknown keyword")
+            old_owner = hot["aliases"].get(phrase) or cold["aliases"].get(phrase)
+            if old_owner and old_owner != keyword:
+                found_old = hot["keywords"].get(old_owner) or cold["keywords"].get(old_owner)
+                old_node = dict(found_old) if found_old else None
             hot["aliases"][phrase] = keyword
+            target_node = dict(hot["keywords"].get(keyword) or cold["keywords"][keyword])
+            all_aliases = cold["aliases"] | hot["aliases"]
+            target_aliases = [p for p, t in all_aliases.items() if t == keyword]
+            old_aliases = [p for p, t in all_aliases.items() if t == old_owner] if old_node else []
+        self._sync_embedding(keyword, target_node, target_aliases)
+        if old_owner and old_node:
+            self._sync_embedding(old_owner, old_node, old_aliases)
         return {"phrase": phrase, "keyword": keyword}
 
     def hook(self, event, name, *, lock_timeout=None):
@@ -767,10 +838,13 @@ class Tools:
         elif name == "UserPromptSubmit":
             memory = self.kge_recall(event.get("prompt", ""), include_pins=False)
             if memory != "{}":
-                return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": memory}}
+                out_event = event_name if event_name in gemini_map else name
+                return {"hookSpecificOutput": {"hookEventName": out_event, "additionalContext": memory}}
         elif name == "Stop" and not event.get("stop_hook_active"):
             transcript = self._hook_transcript(event.get("transcript_path"))
             message = event.get("last_assistant_message")
+            if not isinstance(message, str) or not message:
+                message = event.get("prompt_response")
             if not isinstance(message, str):
                 message = ""
             if transcript or message:

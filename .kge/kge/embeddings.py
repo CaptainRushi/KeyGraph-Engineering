@@ -76,8 +76,10 @@ def check_safe_text(texts: list[str], *, remote: bool) -> None:
 
 def normalize_vector(values) -> list[float]:
     vec = [float(x) for x in values]
+    if not all(math.isfinite(x) for x in vec):
+        raise ValueError("Embedding vector contains non-finite values")
     norm = math.sqrt(sum(x * x for x in vec))
-    if norm == 0.0 or not math.isfinite(norm):
+    if norm == 0.0:
         return vec
     return [x / norm for x in vec]
 
@@ -132,17 +134,19 @@ def _fastembed_cache_dirs() -> list[Path]:
 
 
 def is_model_cached(model_id: str) -> bool:
+    import re
+
     if not model_id:
         return False
     # FastEmbed caches under fastembed_cache/models--qdrant--bge-small-en-v1.5-onnx-q or HF hub names.
     short = model_id.split("/")[-1].lower()
+    pattern = re.compile(rf"(?:^|--){re.escape(short)}(?:$|-onnx)", re.I)
     for base in _fastembed_cache_dirs():
         if not base.is_dir():
             continue
         try:
             for entry in base.iterdir():
-                name = entry.name.lower()
-                if short in name and entry.is_dir():
+                if entry.is_dir() and pattern.search(entry.name):
                     if any(entry.rglob("*.onnx")):
                         return True
         except OSError:
@@ -196,13 +200,26 @@ class FastEmbedBackend:
         return normalize_vector(next(iter(fn([text]))))
 
 
+def _validate_http_url(url: str, *, require_https_remote: bool) -> str:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError(f"Invalid embedding endpoint URL {url!r}: expected http(s) URL")
+    if require_https_remote and parsed.scheme != "https":
+        if host not in ("localhost", "127.0.0.1", "::1") and os.environ.get("KGE_ALLOW_INSECURE_EMBED_URL") != "1":
+            raise ValueError(f"Refusing to send API key over non-HTTPS URL {url!r}")
+    return url.rstrip("/")
+
+
 class OllamaBackend:
     name = "ollama"
     remote = False
 
     def __init__(self, model_id: str, url: str | None = None):
         self.model_id = model_id
-        self.url = (url or os.environ.get("KGE_OLLAMA_URL") or DEFAULT_OLLAMA_URL).rstrip("/")
+        self.url = _validate_http_url(url or os.environ.get("KGE_OLLAMA_URL") or DEFAULT_OLLAMA_URL, require_https_remote=False)
 
     def _post(self, path: str, payload: dict) -> dict:
         import urllib.request
@@ -249,7 +266,7 @@ class OpenAICompatBackend:
 
     def __init__(self, model_id: str, url: str | None = None, api_key: str | None = None):
         self.model_id = model_id
-        self.url = (url or os.environ.get("KGE_EMBED_URL") or DEFAULT_OPENAI_URL).strip()
+        self.url = _validate_http_url((url or os.environ.get("KGE_EMBED_URL") or DEFAULT_OPENAI_URL).strip(), require_https_remote=True)
         self.api_key = (api_key or os.environ.get("KGE_EMBED_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
         if not self.api_key:
             raise ValueError("KGE_EMBED_API_KEY (or OPENAI_API_KEY) is required for openai semantic backend")
@@ -273,8 +290,22 @@ class OpenAICompatBackend:
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-        rows = sorted(body["data"], key=lambda item: item["index"])
-        return [normalize_vector(row["embedding"]) for row in rows]
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, list) or len(data) != len(texts):
+            raise ValueError("Unexpected embedding response payload length")
+        if not all(
+            isinstance(item, dict)
+            and type(item.get("index")) is int
+            and isinstance(item.get("embedding"), list)
+            for item in data
+        ):
+            raise ValueError("Malformed embedding entry in response payload")
+        rows = sorted(data, key=lambda item: item["index"])
+        vectors = [normalize_vector(row["embedding"]) for row in rows]
+        dims = len(vectors[0]) if vectors else 0
+        if not dims or any(len(vec) != dims for vec in vectors):
+            raise ValueError("Inconsistent embedding dimensions in response")
+        return vectors
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return self._embed_batch(texts)

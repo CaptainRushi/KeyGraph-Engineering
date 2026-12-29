@@ -24,6 +24,10 @@ TOKEN = re.compile(r"[\w]+(?:[-.:/][\w]+)*")
 WORD = re.compile(r"[^\W_]+")
 IDENTIFIER = re.compile(r"[a-z0-9]{2,}(?:[._-][a-z0-9]{2,})+", re.I)
 MENTION = re.compile(r"(?<![\w/.-])([#@])([A-Za-z0-9][A-Za-z0-9_.:-]{0,95})")
+CONTRACT_DIRECTIVE = re.compile(
+    r"(?:(?<=^)|(?<=[\s(\[{'\",]))@(?:keep_tests|diff_only|no_prose|strict_ts|max_diff_lines:[0-9]+|only_files:[^\s)\]}'\",;!?]+)(?=$|[\s)\]}'\".,;!?])",
+    re.I,
+)
 IGNORED = frozenset(
     "a about all an and are can choose could did do does for from how i in is it me of on or our please "
     "should still tell the to use was we what when which who why will with would you".split()
@@ -173,10 +177,16 @@ def _tier0_mentions(memory, prompt):
         if prev is None or candidate < prev:
             hits[key] = candidate
 
-    # 1. Explicit #keyword or @keyword mentions (ignore @directive tokens unless matching a saved keyword/alias).
+    # 1. Explicit #keyword or @keyword mentions (skip contract directives like @keep_tests when using @).
+    contract_directives = frozenset({"keep_tests", "diff_only", "no_prose", "strict_ts"})
     for match in MENTION.finditer(prompt):
+        sigil = match.group(1)
         raw = match.group(2).rstrip(".,;:!?")
         lowered = raw.casefold()
+        if sigil == "@" and (
+            lowered in contract_directives or lowered.startswith(("max_diff_lines:", "only_files:"))
+        ):
+            continue
         norm_slug = slug(raw)
         if lowered in keywords:
             record(lowered, match.start(), 0, len(match.group(0)))
@@ -267,7 +277,7 @@ def _bm25_rank(memory, prompt, *, exclude=(), use_concepts=True):
             if base and len(base) >= 4 and base in prompt_cf:
                 file_hits.add(key)
 
-    n_docs = max(1, len(keywords))
+    n_docs = max(1, len(docs))
     avgdl = sum(doc_lens.values()) / max(1, len(doc_lens))
     prompt_words = WORD.findall(prompt_cf)
     trigrams = _trigrams("-".join(prompt_words))
@@ -436,7 +446,9 @@ def recall(
     if max_tokens < estimated_tokens(empty):
         return ""
 
-    cleaned_prompt, inline_labels = labels.extract_filters(prompt[:8192])
+    bounded_prompt = prompt if len(prompt) <= 8192 else prompt[:4096] + "\n" + prompt[-4096:]
+    cleaned_prompt, inline_labels = labels.extract_filters(bounded_prompt)
+    cleaned_prompt = CONTRACT_DIRECTIVE.sub(" ", cleaned_prompt)
     explicit_labels = tuple(labels.clean_labels(label_filter, strict=False)) if label_filter else ()
     required_labels = tuple(dict.fromkeys((*inline_labels, *explicit_labels)))
     filtered_memory = _filter_memory(memory, required_labels, match_all=match_all)
@@ -456,18 +468,21 @@ def recall(
 
     cap = max(MAX_RESULTS, min(len(tier0), MAX_EXPLICIT_RESULTS))
     found = _traverse(keywords, seeds, max_results=cap)
-    if pins and not required_labels:
+    if pins:
         pin_entries = {}
         for key, node in pins.items():
+            if required_labels and not labels.matches(node.get("labels", ()), required_labels, match_all=match_all):
+                continue
             while key in keywords or key in pin_entries:
                 key = "sqlite:" + key
             pin_entries[key] = node
-        yaml_keep = max(len(tier0), min(len(seeds), 2))
-        pin_keep = max(0, cap - yaml_keep)
-        pin_keys = tuple(pin_entries)
-        merged = (*seeds[:yaml_keep], *pin_keys[:pin_keep], *found, *pin_keys[pin_keep:])
-        found = tuple(dict.fromkeys(merged))[:cap]
-        keywords = keywords | pin_entries
+        if pin_entries:
+            yaml_keep = max(len(tier0), min(len(seeds), 2))
+            pin_keep = max(0, cap - yaml_keep)
+            pin_keys = tuple(pin_entries)
+            merged = (*seeds[:yaml_keep], *pin_keys[:pin_keep], *found, *pin_keys[pin_keep:])
+            found = tuple(dict.fromkeys(merged))[:cap]
+            keywords = keywords | pin_entries
     if not found:
         return empty
 
@@ -501,7 +516,14 @@ def recall(
                         for field, value in notes.items() if value}
             cleaned_notes = {field: packer.safe_field(value) for field, value in notes.items() if value}
             if not cleaned_notes:
-                pointers[key] = entry
+                if reserve_all:
+                    # Keep Tier 0 pointer-only keywords in exact prompt order.
+                    entries[key] = entry
+                    note_maps[key] = {}
+                    excerpt_maps[key] = {}
+                    field_orders[key] = []
+                else:
+                    pointers[key] = entry
                 continue
             entries[key] = entry
             note_maps[key] = cleaned_notes
@@ -509,31 +531,42 @@ def recall(
             field_orders[key] = sorted(cleaned_notes, key=lambda field: (-scores[field], field != "ok"))
 
         if reserve_all and entries:
-            # First insert every explicit Tier 0 entry header so ordering and presence are locked.
+            # First insert every explicit Tier 0 entry header in exact prompt order.
             for key, entry in entries.items():
                 packet["keywords"][key] = entry
                 if not fits():
                     del packet["keywords"][key]
-            # Seed ok and fail + labels fairly across ALL Tier 0 entries before expanding any single one.
             active_keys = [key for key in entries if key in packet["keywords"]]
-            fair_limit = max(36, min(140, (max_tokens * 4) // max(1, len(active_keys) * 2)))
+            # Pass 1: seed short ok+fail across ALL Tier 0 entries so no sibling loses fail:.
             for key in active_keys:
                 entry = packet["keywords"][key]
                 for field in field_orders[key]:
-                    candidate = note_maps[key][field] if len(note_maps[key][field]) <= fair_limit else _excerpt(excerpt_maps[key][field], words, fair_limit)
+                    entry[field] = _excerpt(excerpt_maps[key][field], words, 48)
+                    if not fits():
+                        del entry[field]
+            # Pass 2: expand each Tier 0 entry up to fair share before any single note dominates.
+            fair_limit = max(48, min(140, (max_tokens * 3) // max(1, len(active_keys) * 2)))
+            for key in active_keys:
+                entry = packet["keywords"][key]
+                for field in field_orders[key]:
+                    note = note_maps[key][field]
+                    baseline = entry.get(field)
+                    candidate = note if len(note) <= fair_limit else _excerpt(excerpt_maps[key][field], words, fair_limit)
+                    if baseline == candidate:
+                        continue
                     entry[field] = candidate
                     if not fits():
-                        short = _excerpt(excerpt_maps[key][field], words, 48)
-                        entry[field] = short
-                        if not fits():
-                            del entry[field]
+                        if baseline is None:
+                            entry.pop(field, None)
+                        else:
+                            entry[field] = baseline
             for key in active_keys:
                 node_labels = keywords[key].get("labels")
                 if node_labels:
                     packet["keywords"][key]["labels"] = list(node_labels)
                     if not fits():
                         del packet["keywords"][key]["labels"]
-            # Upgrade each Tier 0 entry's fields to full text (preserving ok + fail + labels on siblings).
+            # Pass 3: upgrade each Tier 0 entry's fields to full text as budget allows.
             for key in active_keys:
                 entry = packet["keywords"][key]
                 for field in field_orders[key]:
@@ -545,7 +578,7 @@ def recall(
                         entry[field] = note
                         if fits():
                             continue
-                    for limit in (min(180, max_tokens), 120, 72, 48):
+                    for limit in (min(180, max_tokens), 120, 72):
                         if baseline and len(baseline) >= limit:
                             continue
                         entry[field] = _excerpt(excerpt_maps[key][field], words, limit)

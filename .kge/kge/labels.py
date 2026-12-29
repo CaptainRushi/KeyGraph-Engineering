@@ -11,7 +11,10 @@ DOMAIN_LABELS = (
 KNOWN_LABELS = frozenset((*CORE_KINDS, *DOMAIN_LABELS))
 MAX_LABELS = 8
 LABEL_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
-FILTER_TOKEN = re.compile(r"(?:(?<=^)|(?<=\s))(?:label|tag):([A-Za-z0-9][A-Za-z0-9_-]{0,31})(?=$|\s|[.,;!?])", re.I)
+FILTER_TOKEN = re.compile(
+    r"(?:(?<=^)|(?<=[\s(\[{'\",]))(?:label|tag):([A-Za-z0-9][A-Za-z0-9_-]{0,31}(?:,[A-Za-z0-9][A-Za-z0-9_-]{0,31})*)(?=$|[\s)\]}'\".,;!?])",
+    re.I,
+)
 
 _DECISION_CUE = re.compile(r"(?:^|\b)(?:decision|chose|chosen)\s*:", re.I)
 _FAILURE_CUE = re.compile(r"(?:^|\b)(?:failure|failed|avoid|rejected|dead[- ]end|never)\b", re.I)
@@ -79,6 +82,7 @@ def is_valid_label_list(values) -> bool:
         isinstance(values, list)
         and len(values) <= MAX_LABELS
         and all(isinstance(item, str) and bool(LABEL_SLUG.fullmatch(item)) for item in values)
+        and len(set(values)) == len(values)
     )
 
 
@@ -131,9 +135,10 @@ def extract_filters(prompt: str) -> tuple[str, tuple[str, ...]]:
     extracted: list[str] = []
 
     def _collect(match: re.Match[str]) -> str:
-        norm = normalize(match.group(1), strict=False)
-        if norm and norm not in extracted:
-            extracted.append(norm)
+        for part in match.group(1).split(","):
+            norm = normalize(part, strict=False)
+            if norm and norm not in extracted:
+                extracted.append(norm)
         return ""
 
     cleaned = FILTER_TOKEN.sub(_collect, prompt)
