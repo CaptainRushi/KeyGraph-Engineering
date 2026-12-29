@@ -198,7 +198,7 @@ def hydrate(cx, row, root, activation=1.0, links=(), hashes=None, deadline=None,
                   coupled, row["err_sig"], row["failures"])
 
 
-def expand(cx, root, keyword, scope=None, *, hashes=None):
+def expand(cx, root, keyword, scope=None, *, hashes=None, read_only=False):
     scope = db.branch(root) if scope is None else scope
     slug = db.slug_id(keyword)
     row = cx.execute("SELECT * FROM nodes WHERE slug=? AND scope IN ('*',?)", (slug, scope)).fetchone()
@@ -208,7 +208,8 @@ def expand(cx, root, keyword, scope=None, *, hashes=None):
     if slug.startswith("hint:"):
         edges.extend(map(dict, source_neighbors(cx, slug, scope)))
     return hydrate(cx, row, root, links=edges, hashes=hashes,
-                   deadline=time.monotonic() + LOOKUP_SECONDS, out_tokens=inherit(cx, slug, scope), scope=scope)
+                   deadline=time.monotonic() + LOOKUP_SECONDS, out_tokens=inherit(cx, slug, scope), scope=scope,
+                   read_only=read_only)
 
 
 def activate(cx, root, keywords, deadline=None, scope=None, *, read_only=False):

@@ -16,6 +16,7 @@ YAML_TOOLS = ("kge_recall", "kge_get", "kge_compress_session", "kge_link", "kge_
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 TRANSCRIPT_PROBE_BYTES = 64 * 1024
 HOOK_TRANSCRIPT_BYTES = 1024 * 1024
+GIT_LINE_BYTES = 256 * 1024
 
 
 def _open_regular_fd(path, *, max_bytes=MAX_SOURCE_BYTES):
@@ -59,6 +60,19 @@ def _transcript_tail(source):
     if not on_boundary:
         raw = raw.partition(b"\n")[2]
     return raw.decode("utf-8-sig", errors="replace")
+
+
+def _git_lines(stream, first):
+    yield first.decode("utf-8-sig", errors="replace").rstrip("\r\n")
+    while line := stream.readline(GIT_LINE_BYTES + 1):
+        if len(line) > GIT_LINE_BYTES and not line.endswith(b"\n"):
+            if not line.startswith((b"+", b"-", b" ")):
+                raise ValueError("Git patch metadata line exceeds the input limit")
+            # A generated file can put megabytes on a single diff line. Patch bodies are never saved.
+            while line and not line.endswith(b"\n"):
+                line = stream.readline(GIT_LINE_BYTES + 1)
+            continue
+        yield line.decode("utf-8", errors="replace").rstrip("\r\n")
 
 
 def _has_symlink_below(base, target):
@@ -118,7 +132,9 @@ class Tools:
         if isinstance(source, Path):
             if source.is_symlink():
                 raise ValueError("Refusing to follow symlink source path")
-            return _read_regular_file(source)
+            path = source.resolve()
+            ref = path.relative_to(self.root).as_posix() if path.is_relative_to(self.root) else ""
+            return _read_regular_file(path), ref
         if not isinstance(source, str):
             raise ValueError("Expected a source path or text")
         if "\x00" in source:
@@ -134,7 +150,7 @@ class Tools:
                 exists = False
             if exists:
                 if candidate.is_dir() and not candidate.is_symlink():
-                    return source
+                    return source, ""
                 if _has_symlink_below(self.root, candidate):
                     try:
                         resolved = candidate.resolve()
@@ -149,11 +165,12 @@ class Tools:
                 rel = PurePosixPath(resolved.relative_to(self.root).as_posix())
                 if recall.is_secret_path(rel):
                     raise ValueError("Refusing to read secret or internal KGE file")
-                return _read_regular_file(resolved)
-        return source
+                return _read_regular_file(resolved), rel.as_posix()
+        return source, ""
 
     def kge_recall(self, prompt, max_tokens=recall.DEFAULT_BUDGET, *, include_pins=True):
-        memory = self.store.load()
+        hot, cold = self.store.load(), self.store.load(archive=True)
+        memory = {section: cold[section] | hot[section] for section in yaml_store.SECTIONS}
         pins = {}
         if include_pins and isinstance(prompt, str):
             try:
@@ -194,7 +211,7 @@ class Tools:
                 key = cold["aliases"].get(recall.normalize(key), key)
             node = hot["keywords"].get(key) or cold["keywords"].get(key)
         if node is None:
-            return {}
+            return self._get_pin(keyword)
         sessions = {}
         for sid in node.get("sessions", ()):
             session = hot["sessions"].get(sid)
@@ -204,16 +221,53 @@ class Tools:
                 session = cold["sessions"].get(sid)
             if session and session.get("delta"):
                 sessions[sid] = session["delta"]
-        return {"keyword": key, **node, "sessions": sessions}
+        return {"keyword": key, **node, "stale": False, "shifted": False,
+                **recall.anchor_status(node, self.root), "sessions": sessions}
+
+    def _get_pin(self, keyword):
+        from . import graph
+
+        database = self.root / ".kge" / "memory.sqlite"
+        if not database.is_file() or database.is_symlink():
+            return {}
+        scope = db.branch(self.root)
+        with closing(db.connect(self.root)) as cx:
+            alias = cx.execute("""
+                SELECT target FROM aliases WHERE phrase=? AND kind='kw' AND scope IN ('*',?)
+                ORDER BY scope=? DESC LIMIT 1
+            """, (db.normalize_phrase(keyword), scope, scope)).fetchone()
+            key = alias["target"] if alias else keyword
+            try:
+                node = graph.expand(cx, self.root, key, scope, read_only=True)
+            except ValueError:
+                return {}
+        if node.slug.startswith("hint:"):
+            return {}
+        return {"keyword": node.slug, "where": node.where_ref, "ok": node.ok_note, "fail": node.fail_note,
+                "out": node.out_tokens, "stale": node.stale, "shifted": node.status == "SHIFTED", "source": "sqlite"}
 
     def kge_compress_session(self, session_id, source_path_or_text, *, final_message="", last_turn=False,
                              lock_timeout=None):
+        raw, source = self._read_source(source_path_or_text)
+        facts = distiller.distill(self.root, raw, final_message=final_message, last_turn=last_turn, source=source)
+        return self._save_facts(session_id, facts, lock_timeout)
+
+    def compress_stream(self, session_id, stream):
+        first = stream.readline(GIT_LINE_BYTES + 1)
+        if distiller.is_git_header(first.decode("utf-8-sig", errors="replace")):
+            if len(first) > GIT_LINE_BYTES:
+                raise ValueError("Git patch metadata line exceeds the input limit")
+            facts = distiller.distill_git(self.root, _git_lines(stream, first))
+            return self._save_facts(session_id, facts, None)
+        raw = first + stream.read(MAX_SOURCE_BYTES + 1 - len(first))
+        if len(raw) > MAX_SOURCE_BYTES:
+            raise ValueError(f"Source text exceeds {MAX_SOURCE_BYTES} byte limit")
+        return self.kge_compress_session(session_id, raw.decode("utf-8-sig", errors="replace"))
+
+    def _save_facts(self, session_id, facts, lock_timeout):
         if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", session_id):
             raise ValueError("Expected a session ID of up to 128 letters, digits or punctuation (._:-)")
-        raw = self._read_source(source_path_or_text)
-        keywords, aliases, timestamp, delta = distiller.distill(
-            self.root, raw, final_message=final_message, last_turn=last_turn
-        )
+        keywords, aliases, timestamp, delta = facts
         if not keywords:
             return {"session_id": session_id, "keywords": 0}
 
@@ -232,8 +286,7 @@ class Tools:
                         _edge(node, target, relationship)
                 node["out"] = list(dict.fromkeys([*node["out"], *previous.get("out", ())]))
                 node["score"] = max(node["score"], previous.get("score", 0))
-                for field in ("ok", "fail"):
-                    node[field] = node[field] or previous.get(field, "")
+                distiller.retain_notes(node, previous)
                 if not node["where"]:
                     for field in ("where", "hash", "line_hash", "window_hash"):
                         node[field] = previous.get(field, "")

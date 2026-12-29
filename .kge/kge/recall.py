@@ -1,6 +1,7 @@
 """Match prompt keywords, follow graph edges and render a bounded YAML slice."""
 
 from collections import deque
+from functools import lru_cache
 from hashlib import sha1
 from pathlib import PurePosixPath
 import re
@@ -15,10 +16,18 @@ MAX_BUDGET = 4096
 MAX_RESULTS = 5
 TOKEN = re.compile(r"[\w]+(?:[-.:/][\w]+)*")
 WORD = re.compile(r"[^\W_]+")
+IDENTIFIER = re.compile(r"[a-z0-9]{2,}(?:[._-][a-z0-9]{2,})+", re.I)
 IGNORED = frozenset(
-    "a about an and are choose did do does for from how i in is it me of on or please tell "
-    "the to use was we what when which who why will with would you".split()
+    "a about all an and are can choose could did do does for from how i in is it me of on or our please "
+    "should still tell the to use was we what when which who why will with would you".split()
 )
+CONCEPTS = {
+    word: group[0] for group in (
+        ("payment", "billing", "checkout"), ("stylesheet", "css"), ("export", "download"),
+        ("invisible", "hidden", "vanish", "blank"), ("limit", "cap", "quota"),
+        ("concurrent", "parallel"), ("locked", "restricted", "gated"),
+    ) for word in group
+}
 
 def normalize(text):
     return " ".join(TOKEN.findall(text.casefold()))
@@ -79,9 +88,58 @@ def _trigrams(text):
     return {text[i:i + 3] for i in range(len(text) - 2)}
 
 
+def _terms(text):
+    terms = set(IDENTIFIER.findall(text.casefold()))
+    for word in set(WORD.findall(text.casefold())) - IGNORED:
+        if len(word) > 5 and word.endswith("ies"):
+            stem = word[:-3] + "y"
+        else:
+            stem = word.removesuffix("s") if len(word) > 4 and not word.endswith(("ss", "us", "is")) else word
+        for suffix in ("ing", "ed"):
+            if len(stem) >= len(suffix) + 4 and stem.endswith(suffix):
+                stem = stem.removesuffix(suffix)
+                break
+        terms.add(CONCEPTS.get(stem, stem))
+    return terms
+
+
+@lru_cache(maxsize=4096)
+def _saved_terms(text):
+    return frozenset(_terms(text))
+
+
+def _note_score(words, text):
+    if not text or not words:
+        return 0
+    best = 0
+    for passage in text.splitlines():
+        shared = words & _saved_terms(passage)
+        named = sum(bool(IDENTIFIER.fullmatch(term)) for term in shared)
+        if len(shared) >= 2 or named:
+            best = max(best, len(shared) + len(shared) / len(words) + 2 * named)
+    return best
+
+
+def _display_notes(node, words):
+    notes = {field: node.get(field, "") for field in ("ok", "fail")}
+    scores = {field: _note_score(words, text) for field, text in notes.items()}
+    anchor = node
+    best = max(scores.values())
+    for older in node.get("history", ()):
+        for field in notes:
+            score = _note_score(words, older.get(field, ""))
+            if score > scores[field]:
+                notes[field], scores[field] = older[field], score
+                if score > best and older.get("where"):
+                    anchor, best = older, score
+    return notes, scores, anchor
+
+
 def _match(memory, prompt):
     keywords, aliases = memory["keywords"], memory["aliases"]
+    prompt = prompt if len(prompt) <= 8192 else prompt[:4096] + "\n" + prompt[-4096:]
     tokens = TOKEN.findall(prompt.casefold())
+    max_phrase = min(64, max(4, max((len(phrase.split()) for phrase in aliases), default=0)))
     exact = {}
     for index, token in enumerate(tokens):
         if token in keywords:
@@ -91,7 +149,7 @@ def _match(memory, prompt):
             canonical = aliases.get(filename)
             if line.isdigit() and canonical in keywords:
                 exact[canonical] = max(exact.get(canonical, 0), 9)
-        for length in range(1, min(4, len(tokens) - index) + 1):
+        for length in range(1, min(max_phrase, len(tokens) - index) + 1):
             phrase = " ".join(tokens[index:index + length])
             canonical = aliases.get(phrase)
             if canonical in keywords:
@@ -101,36 +159,37 @@ def _match(memory, prompt):
                 exact[candidate] = max(exact.get(candidate, 0), 8 + length)
 
     fuzzy = {}
-    if len(exact) < 2:
+    if len(exact) < MAX_RESULTS:
         prompt_words = WORD.findall(prompt.casefold())
-        words = set(prompt_words) - IGNORED
+        words = _terms(prompt)
         trigrams = _trigrams("-".join(prompt_words))
         for mapping in (keywords, aliases):
             for key in mapping:
                 target = key if mapping is keywords else aliases[key]
                 if target not in keywords or target in exact:
                     continue
-                parts = set(WORD.findall(key)) - IGNORED
+                parts = _saved_terms(key)
                 overlap = len(words & parts)
                 key_trigrams = _trigrams(slug(key))
                 resemblance = len(key_trigrams & trigrams) / max(1, len(key_trigrams))
-                if overlap or resemblance >= 0.65 and len(key_trigrams) >= 3:
+                if overlap >= (2 if exact else 1) or resemblance >= 0.65 and len(key_trigrams) >= 3:
                     score = overlap + overlap / max(1, len(parts)) + resemblance
                     fuzzy[target] = max(fuzzy.get(target, 0), score)
-        if len(words) >= 2 and not exact:
+        if len(words) >= 2:
             for key, node in keywords.items():
-                for field in ("ok", "fail"):
-                    note_words = set(WORD.findall(node.get(field, "").casefold())) - IGNORED
-                    overlap = len(words & note_words)
-                    if overlap >= 2 and overlap * 2 >= len(words):
-                        fuzzy[key] = max(fuzzy.get(key, 0), overlap + overlap / len(words))
+                if key not in exact:
+                    _, scores, _ = _display_notes(node, words)
+                    if max(scores.values()):
+                        # Matching remembered prose outranks a fuzzy filename.
+                        priority = -3 if node.get("superseded") else 0
+                        fuzzy[key] = max(fuzzy.get(key, 0), 2 + max(scores.values()) + priority)
 
     def rank(scores):
         return sorted(scores, key=lambda key: (-scores[key], -keywords[key].get("score", 0), key))
 
     seeds = rank(exact)
-    if len(seeds) < 2:
-        seeds.extend(rank(fuzzy)[:2 - len(seeds)])
+    if len(seeds) < MAX_RESULTS:
+        seeds.extend(rank(fuzzy)[:max(0, 3 - len(seeds))])
     return seeds[:MAX_RESULTS]
 
 
@@ -152,6 +211,47 @@ def _traverse(keywords, seeds):
     return found
 
 
+def anchor_status(node, root, *, hashes=None, anchored_files=None):
+    where = node.get("where", "")
+    entry = {"where": packer.safe_path(where)} if where else {}
+    for status in ("stale", "shifted", "superseded"):
+        if node.get(status):
+            entry[status] = True
+    if not where or not node.get("hash"):
+        return entry
+    hashes = {} if hashes is None else hashes
+    filename = db.file_part(where)
+    window = node.get("window_hash", "")
+    if filename not in hashes:
+        need_lines = bool(window) or (anchored_files is not None and filename in anchored_files)
+        hashes[filename] = file_snapshot(root, where, lines_needed=need_lines)
+    digest, lines = hashes[filename]
+    if digest == node["hash"]:
+        return entry
+    number = graph.line_number(where)
+    if lines and re.fullmatch(r"\d{1,2}:\d{1,2}:[0-9a-f]{16}", window):
+        moved = graph.locate(lines, number, node.get("line_hash", ""), window,
+                             time.monotonic() + graph.LOOKUP_SECONDS)
+        if moved == number and moved:
+            return entry
+        if moved:
+            return {**entry, "where": packer.safe_path(f"{filename}:{moved}"), "shifted": True}
+    return {**entry, "stale": True}
+
+
+def _excerpt(text, prompt_words, limit):
+    if len(text) <= limit:
+        return text
+    # Keep a matching code identifier ahead of incidental repeated words in a long note.
+    match = next((part for part in IDENTIFIER.finditer(text) if part[0].casefold() in prompt_words), None)
+    if match is None:
+        match = next((part for part in WORD.finditer(text) if part[0].casefold() in prompt_words), None)
+    start = max(0, match.start() - min(limit // 3, max(0, limit - len(match[0])))) if match else 0
+    end = start + limit
+    part = text[start:end].strip()
+    return ("…" if start else "") + part + ("…" if end < len(text) else "")
+
+
 def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET, *, pins=None):
     if not isinstance(prompt, str):
         raise ValueError("Expected a text prompt")
@@ -161,17 +261,18 @@ def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET, *, pins=None):
     if max_tokens < estimated_tokens(empty):
         return ""
     keywords, sessions = memory["keywords"], memory["sessions"]
-    found = _traverse(keywords, _match(memory, prompt))
+    seeds = _match(memory, prompt)
+    found = _traverse(keywords, seeds)
     if pins:
         pin_entries = {}
         for key, node in pins.items():
             while key in keywords or key in pin_entries:
                 key = "sqlite:" + key
             pin_entries[key] = node
-        yaml_keep = min(len(found), 2)
+        yaml_keep = min(len(seeds), 2)
         pin_keep = max(0, MAX_RESULTS - yaml_keep)
         pin_keys = tuple(pin_entries)
-        merged = (*pin_keys[:pin_keep], *found, *pin_keys[pin_keep:])
+        merged = (*seeds[:yaml_keep], *pin_keys[:pin_keep], *found, *pin_keys[pin_keep:])
         found = tuple(dict.fromkeys(merged))[:MAX_RESULTS]
         keywords = keywords | pin_entries
     if not found:
@@ -183,43 +284,59 @@ def recall(memory, prompt, root, max_tokens=DEFAULT_BUDGET, *, pins=None):
     def fits():
         return estimated_tokens(yaml_store.dump(packet, compact=True)) <= max_tokens
 
-    anchored_files = {db.file_part(keywords[key]["where"]) for key in found
-                      if keywords[key].get("where") and keywords[key].get("window_hash")}
+    words = _terms(prompt[:8192])
+    selected = {key: _display_notes(keywords[key], words) for key in found}
+    anchored_files = {db.file_part(node["where"]) for _, _, node in selected.values()
+                      if node.get("where") and node.get("window_hash")}
+    pointers = {}
     for key in found:
-        node = keywords[key]
-        where = node.get("where", "")
-        entry = {"where": packer.safe_path(where)} if where else {}
-        for status in ("stale", "shifted"):
-            if node.get(status):
-                entry[status] = True
-        if where and node.get("hash"):
-            filename = where.split(":", 1)[0]
-            if filename not in hashes:
-                hashes[filename] = file_snapshot(root, where, lines_needed=filename in anchored_files)
-            digest, lines = hashes[filename]
-            if digest != node["hash"]:
-                entry["stale"] = True
-                window = node.get("window_hash", "")
-                if lines and re.fullmatch(r"\d{1,2}:\d{1,2}:[0-9a-f]{16}", window):
-                    number = graph.line_number(where)
-                    moved = graph.locate(lines, number, node.get("line_hash", ""), window,
-                                         time.monotonic() + graph.LOOKUP_SECONDS)
-                    if moved and moved != number:
-                        entry = {"where": packer.safe_path(f"{filename}:{moved}"), "shifted": True}
+        notes, scores, node = selected[key]
+        entry = anchor_status(node, root, hashes=hashes, anchored_files=anchored_files)
+        excerpts = {field: packer.safe_field(max(value.splitlines(), key=lambda line: _note_score(words, line)))
+                    for field, value in notes.items() if value}
+        notes = {field: packer.safe_field(value) for field, value in notes.items() if value}
+        if not notes:
+            pointers[key] = entry
+            continue
+        packet["keywords"][key] = entry
+        fields = sorted(notes, key=lambda field: (-scores[field], field != "ok"))
+        # Seed both facts before an especially long decision can use the entire budget.
+        if len(fields) == 2:
+            entry.update((field, _excerpt(excerpts[field], words, 48)) for field in fields)
+            if not fits():
+                for field in fields:
+                    del entry[field]
+        for field in fields:
+            note = notes[field]
+            baseline = entry.get(field)
+            if len(note) <= max_tokens * 5:
+                entry[field] = note
+                if fits():
+                    continue
+            for limit in (min(160, max_tokens), 72, 32):
+                entry[field] = _excerpt(excerpts[field], words, limit)
+                if fits():
+                    break
+            else:
+                if baseline is None:
+                    entry.pop(field, None)
+                else:
+                    entry[field] = baseline
+        if not any(field in entry for field in notes):
+            pointers[key] = entry
+            del packet["keywords"][key]
+
+    for key, entry in pointers.items():
         packet["keywords"][key] = entry
         if not fits():
             del packet["keywords"][key]
 
-    for field in ("out", "ok", "fail", "links"):
+    for field in ("out", "links"):
         for key, entry in packet["keywords"].items():
             value = keywords[key].get(field)
             if not value:
                 continue
-            if field in ("ok", "fail"):
-                value = packer.safe_field(value)
-                if not value:
-                    continue
-            elif field == "out":
+            if field == "out":
                 cleaned = []
                 for token in value:
                     try:
