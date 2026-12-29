@@ -27,12 +27,14 @@ Install the package once and connect it to each Git project where you want memor
 With [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/), choose one command to install a KGE wheel in its own environment. Run the command from the directory containing the wheel.
 
 ```sh
-pipx install ./keyword_engineering-2.1.1-py3-none-any.whl
+pipx install ./keyword_engineering-2.1.2-py3-none-any.whl
 # Or use uv
-uv tool install ./keyword_engineering-2.1.1-py3-none-any.whl
+uv tool install ./keyword_engineering-2.1.2-py3-none-any.whl
 ```
 
 From a source checkout, use `pipx install .`, `uv tool install .`, or `python -m pip install .` in an activated virtual environment. Use the corresponding tool's uninstall command with the package name `keyword-engineering` to remove the installed commands. Project memory stays in each repository's `.kge/` directory.
+
+If a Linux non-login shell cannot find KGE after a `uv tool install`, run `export PATH="$(uv tool dir --bin):$PATH"` in that shell or use `"$(uv tool dir --bin)/kge"` directly. The tool environment already includes PyYAML. Source entry points use the Python environment from which you launch them.
 
 ### Connect your coding agent
 
@@ -181,7 +183,7 @@ kge graphify-query 'invoice.py::round_total' --kind tests --depth 3
 
 Use `--kind callees` for functions the symbol calls and `--kind impact` to trace affected callers and files. The MCP equivalent is `kge_graph_query`. Results include file locations and available edge confidence. Test candidates come from static call paths and naming conventions. Run the candidates to verify behavior.
 
-Exports up to 8 MiB are accepted. Each branch and export path owns a snapshot. Re-importing refreshes its anchors and removes obsolete facts. Use the same `--source-id NAME` for successive exports of one source. Graphify hints are low-weight relationships. [Source graph implementation](.kge/kge/source_graph.py)
+Exports up to 8 MiB are accepted. Each branch and export path owns a snapshot. Re-importing refreshes its anchors and removes obsolete facts. Use the same `--source-id NAME` for successive exports of one source. When import omits edges, `skipped_edge_reasons` lists the counts. Self-loops are omitted, and duplicate edge records are merged. Importing a source graph does not create session notes. A prompt that only matches Graphify hints can return an empty `kge_recall` result while `graphify-query` and the prompt hook still return source information. [Source graph implementation](.kge/kge/source_graph.py)
 
 ## Measured results
 

@@ -1,5 +1,6 @@
 """Import a local Graphify export as a branch-scoped source snapshot."""
 
+from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
@@ -73,19 +74,27 @@ def edge_evidence(root, entry):
 
 def edges_from(entries, symbols, root):
     edges = {}
+    skipped = Counter()
     for entry in entries:
         if not isinstance(entry, dict):
+            skipped["invalid_edge"] += 1
             continue
         raw_src = entry.get("source")
         raw_dst = entry.get("target")
         if type(raw_src) not in (str, int) or type(raw_dst) not in (str, int):
+            skipped["invalid_endpoint"] += 1
             continue
         src = symbols.get(str(raw_src))
         dst = symbols.get(str(raw_dst))
-        if src is None or dst is None or src == dst:
+        if src is None or dst is None:
+            skipped["missing_endpoint"] += 1
+            continue
+        if src == dst:
+            skipped["self_loop"] += 1
             continue
         rel = entry.get("relation", "depends_on")
         if not isinstance(rel, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,47}", rel):
+            skipped["invalid_relation"] += 1
             continue
         where, confidence, score = edge_evidence(root, entry)
         extra = entry.get("also_seen")
@@ -99,9 +108,10 @@ def edges_from(entries, symbols, root):
                                                       "confidence_score": strength})
         key = src.slug, dst.slug, rel, where
         if key in edges:
+            skipped["duplicate"] += 1
             alternative = {**edges[key][2], **alternative}
         edges[key] = (confidence, score, alternative)
-    return edges
+    return edges, skipped
 
 
 def anchor_hashes(root, symbols):
@@ -153,7 +163,7 @@ def import_graphify(cx, source, root, *, source_id=None):
     source_key = ("id:" + source_id if source_id is not None else
                   "path:" + (source.relative_to(root).as_posix() if source.is_relative_to(root) else str(source)))
     symbols = symbols_from(nodes, root, scope, source_key)
-    links = edges_from(edges, symbols, root)
+    links, skipped_edges = edges_from(edges, symbols, root)
     hashes = anchor_hashes(root, symbols.values())
     with db.write(cx):
         if file_version(source.stat()) != signature or (db.branch(root) or "*") != scope:
@@ -205,4 +215,6 @@ def import_graphify(cx, source, root, *, source_id=None):
     counts = {"nodes": len(symbols), "edges": len(links)}
     if len(nodes) != len(symbols) or len(edges) != len(links):
         counts.update(skipped_nodes=len(nodes) - len(symbols), skipped_edges=len(edges) - len(links))
+    if skipped_edges:
+        counts["skipped_edge_reasons"] = dict(skipped_edges)
     return counts
