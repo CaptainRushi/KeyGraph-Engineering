@@ -20,17 +20,45 @@ flowchart TD
 
 A **keyword** is the stable name of a memory entry. An **alias** maps a phrase people use to that entry. An **anchor** points to a file and line so the agent can check the original context. A uniquely relocated anchor is reported as shifted. A changed or missing anchor is reported as stale when KGE cannot verify a move. Read that file before relying on the historical note.
 
-## Setup
+## Install on your device
 
-Use Git and Python 3.10+ with SQLite FTS5 and its trigram tokenizer. The checked-in Codex hooks run SQLite recall and contract checks with the standard library. Install PyYAML in the Python environment your client uses to enable YAML session memory and run the walkthrough below.
+Install the package once and connect it to each Git project where you want memory. Use Git and Python 3.10+ with SQLite FTS5 and its trigram tokenizer. The Python package installs PyYAML automatically. You can use any coding agent that supports local stdio MCP or can run terminal commands.
+
+With [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/), choose one command to install a KGE wheel in its own environment. Run the command from the directory containing the wheel.
 
 ```sh
-python3 -m pip install -r .kge/requirements.txt
+pipx install ./keyword_engineering-2.1.0-py3-none-any.whl
+# Or use uv
+uv tool install ./keyword_engineering-2.1.0-py3-none-any.whl
 ```
 
-- **Codex**. Start from the checkout and trust the project. Review the four commands in `/hooks` and confirm the `kge` server in `/mcp`. The checked-in configuration enables combined recall and contract checks. [Hook configuration](.codex/hooks.json) · [MCP configuration](.codex/config.toml)
-- **Other MCP clients**. Register a stdio server named `kge` with command `python3` and argument `/absolute/path/to/checkout/.kge/kge/mcp_server.py`. The script finds its own checkout. Append `--root /absolute/path/to/other/checkout` to select a different one. [MCP implementation](.kge/kge/mcp_server.py)
-- **Shell**. Run `python3 .kge/kge/cli.py` from the checkout. The CLI supports explicit recall, work checkpoints, verification, source queries, and standalone `hook-yaml` capture and recall. [CLI implementation](.kge/kge/cli.py)
+From a source checkout, use `pipx install .`, `uv tool install .`, or `python -m pip install .` in an activated virtual environment. Use the corresponding tool's uninstall command with the package name `keyword-engineering` to remove the installed commands. Project memory stays in each repository's `.kge/` directory.
+
+### Connect your coding agent
+
+Open a terminal in the Git project the agent will work on. Run `kge doctor` to check Git, Python, SQLite and PyYAML. Then run the setup command for your client. Setup adds local KGE data paths to Git's local exclude file and prints a configuration snippet. Merge the snippet into the existing settings, then restart or reload the client. Absolute paths in the snippet tie that server to the selected project and Python installation. Run setup again if either moves.
+
+| Client | Generate configuration | Where to put it |
+| --- | --- | --- |
+| Codex | `kge setup codex` | Project `.codex/config.toml` |
+| Claude Code | `kge setup claude` | Project `.mcp.json` |
+| Cursor | `kge setup cursor` | Project `.cursor/mcp.json` |
+| Gemini CLI | `kge setup gemini` | Project `.gemini/settings.json` |
+| VS Code / Copilot | `kge setup vscode` | Project `.vscode/mcp.json` |
+| OpenCode | `kge setup opencode` | Project `opencode.json` |
+| Other local stdio MCP clients | `kge setup mcp` | Client's MCP settings. Use the command and argument list it prints. |
+| Terminal-only agents | `kge setup cli` | No client configuration. Run `kge` commands in the project. |
+
+Use `--root PATH` with setup to target another Git worktree. Manual MCP configuration can also launch `kge-mcp --root PATH` if the client's environment can find `kge-mcp`. For automatic recall and contract checks in Codex, merge the output of `kge setup codex-hooks` into the project's `.codex/hooks.json`. Use `--shell posix` or `--shell powershell` if your hook runner uses a different shell from the platform default. Review and trust the project settings, then check `/hooks` and `/mcp` in Codex.
+
+Ask your agent to call `kge_recall` before editing and `kge_compress_session` with a short labeled note after it verifies a decision. You can make that recurring behavior part of the project's agent instructions. Try the same workflow from the shell with a sample note.
+
+```sh
+kge kge_compress_session first-note "Decision: Keep price calculations in integer cents."
+kge kge_recall "integer cents" --max-tokens 240
+```
+
+The installed CLI discovers the current Git project even from a subdirectory. To use the original source entry points in the KGE checkout, run `python -m pip install -r .kge/requirements.txt` to install dependencies, then run `python .kge/kge/cli.py`. The checkout's own Codex [hook configuration](.codex/hooks.json) and [MCP configuration](.codex/config.toml) continue to use those source entry points.
 
 ## Walkthrough — remember an invoice rounding decision
 
@@ -112,7 +140,7 @@ keywords:
 
 ### Save and recall repository knowledge
 
-- Use `kge_compress_session SESSION SOURCE` with labeled `Decision:`, `Failure:`, and `Out:` lines, a supported Codex or Claude JSONL transcript, or a Git patch. Use `-` to read stdin. For example, `git log -10 -p | python3 .kge/kge/cli.py kge_compress_session git-history -` extracts notes from recent commits.
+- Use `kge_compress_session SESSION SOURCE` with labeled `Decision:`, `Failure:`, and `Out:` lines, a supported Codex or Claude JSONL transcript, or a Git patch. Use `-` to read stdin. For example, `git log -10 -p | kge kge_compress_session git-history -` extracts notes from recent commits.
 - Use `kge_recall PROMPT --max-tokens 240` for a compact slice of matching YAML notes and SQLite pins. Use `kge_alias PHRASE KEYWORD` for wording you expect to recur and `kge_get KEYWORD` for details, including an archived YAML keyword.
 - Use `kge_link SRC DST REL` to record a verified relationship. Supported relationships are `causes`, `fixes`, `depends_on`, `part_of`, and `breaks`. MCP also exposes `kge_pin`, `kge_expand`, `kge_expand_many`, `kge_learn_alias`, and `kge_session_close`. Supplying `weight` to the MCP `kge_link` tool links SQLite pins.
 
@@ -146,9 +174,9 @@ Omit the task ID when resuming to find the sole open checkpoint. Set `session_id
 With Graphify on `PATH`, build a code-only index in a project that contains `invoice.py`. Or import an existing Graphify JSON export with `import-graphify path/to/graph.json`.
 
 ```sh
-python3 .kge/kge/cli.py graphify-index
-python3 .kge/kge/cli.py graphify-query 'invoice.py::round_total' --kind callers --depth 3
-python3 .kge/kge/cli.py graphify-query 'invoice.py::round_total' --kind tests --depth 3
+kge graphify-index
+kge graphify-query 'invoice.py::round_total' --kind callers --depth 3
+kge graphify-query 'invoice.py::round_total' --kind tests --depth 3
 ```
 
 Use `--kind callees` for functions the symbol calls and `--kind impact` to trace affected callers and files. The MCP equivalent is `kge_graph_query`. Results include file locations and available edge confidence. Test candidates come from static call paths and naming conventions. Run the candidates to verify behavior.
@@ -193,8 +221,12 @@ In the file-edit fixture, a distant edit made the v1 anchor stale. The v2 anchor
 
 Run the full suite with `python3 -m unittest discover -s .kge/tests -v`.
 
+## Build the package
+
+From the source checkout, run `uv build` to write the wheel and source distribution to `dist/`. Install the wheel in a clean environment and run `kge doctor` from a separate Git repository to check the installed entry point and dependencies.
+
 ## Local storage and maintenance
 
 The ignored files `.kge/memory.yaml` and `.kge/archive.yaml` hold active and archived notes. KGE writes JSON-compatible YAML and can still read older block-style YAML. The ignored SQLite database at `.kge/memory.sqlite` stores pins, checkpoints, receipts, and imported source data. KGE upgrades version 1 databases in place, preserves existing pins and links, and adds line-window fingerprints to eligible legacy pins on lookup.
 
-Use `stats` to inspect the database or `cochange` to update file-pair history from recent Git commits. Run `python3 .kge/kge/cli.py daemon` in a separate terminal to enable the optional Unix socket. Hooks use it when available and fall back to direct execution. The daemon exits after ten idle minutes.
+Use `kge stats` to inspect the database or `kge cochange` to update file-pair history from recent Git commits. On Linux and macOS, run `kge daemon` in a separate terminal to enable the optional Unix socket. Hooks use it when available and fall back to direct execution. The daemon exits after ten idle minutes.

@@ -7,11 +7,12 @@ import sqlite3
 import sys
 import time
 
-if not __package__:
+_source_script = not __package__
+if _source_script:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "kge"
 
-from . import db, graph, packer, verifier
+from . import __version__, db, graph, packer, project, verifier
 
 YAML_TOOLS = ("kge_recall", "kge_get", "kge_compress_session", "kge_link", "kge_alias")
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -227,7 +228,7 @@ def dispatch(cx, root, request):
     if method == "initialize":
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
-                  "capabilities": {"tools": {}}, "serverInfo": {"name": "kge", "version": "2.0.0"}}
+                  "capabilities": {"tools": {}}, "serverInfo": {"name": "kge", "version": __version__}}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
@@ -248,15 +249,17 @@ def dispatch(cx, root, request):
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
-def main():
-    root = db.ROOT
-    if len(sys.argv) > 1:
-        import argparse
+def main(default_root=None):
+    import argparse
 
-        parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("--root", type=Path, default=root)
-        root = parser.parse_args().root.resolve()
-    for line in sys.stdin:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=default_root)
+    args = parser.parse_args()
+    try:
+        root = project.resolve(args.root)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"KGE: {error}\n")
+    for line in sys.stdin.buffer:
         try:
             request = json.loads(line)
         except ValueError:
@@ -267,8 +270,8 @@ def main():
             except (OSError, sqlite3.Error):
                 response = rpc_error(request.get("id"), -32603, "KGE storage error")
         if response is not None:
-            print(json.dumps(response, ensure_ascii=False), flush=True)
+            print(json.dumps(response), flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(db.ROOT if _source_script else None))

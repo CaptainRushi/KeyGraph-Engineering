@@ -5,12 +5,13 @@ from pathlib import Path
 import sys
 import time
 
-if not __package__:
+_source_script = not __package__
+if _source_script:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "kge"
 
 _fast_payload = None
-if (__name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("hook-")
+if (_source_script and len(sys.argv) == 2 and sys.argv[1].startswith("hook-")
         and sys.argv[1] != "hook-yaml"):
     _root = Path(__file__).resolve().parents[2]
     if (_root / ".kge" / "hook.sock").is_socket():
@@ -25,36 +26,27 @@ if (__name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("ho
                 _client.close()
                 print(f"KGE: {_error}", file=sys.stderr)
                 raise SystemExit(1)
-            try:
-                _wire = json.dumps([sys.argv[1], 280, None, _event]).encode()
-                if len(_wire) < daemon.MAX_REQUEST:
-                    _answer = daemon.request(_client, _wire)
-                    if not isinstance(_answer, dict) or "error" in _answer or "result" not in _answer:
-                        raise ValueError("Invalid daemon response")
-                    from . import hook_memory
+            if _answer := daemon.forward(_client, sys.argv[1], 280, None, _event):
+                from . import hook_memory
 
-                    _result = hook_memory.finish(
-                        sys.argv[1], _root, _event, _answer["result"], 280, None,
-                        retry_accepted=bool(_answer.get("retry_accepted")),
-                    )
-                    print(json.dumps(_result, ensure_ascii=False))
-                    raise SystemExit(0)
-            except (OSError, ValueError, TypeError):
-                pass
-            finally:
-                _client.close()
+                _result = hook_memory.finish(
+                    sys.argv[1], _root, _event, _answer["result"], 280, None,
+                    retry_accepted=bool(_answer.get("retry_accepted")),
+                )
+                print(json.dumps(_result, ensure_ascii=False))
+                raise SystemExit(0)
 
 from contextlib import closing, nullcontext
 import re
 import shlex
 import sqlite3
 
-from . import db, graph, packer, verifier
+from . import __version__, db, graph, packer, project, verifier
 
 PATCH_PATH = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
 TEST_PATH = db.TEST_PATH
 CHECK_STATUS = "KGE_CHECK_EXIT="
-PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
+PYTHON = re.compile(r"(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?", re.IGNORECASE)
 HOOKS = ("hook-session-start", "hook-pre-prompt", "hook-post-tool", "hook-stop")
 COMMANDS = (*HOOKS, "stats", "cochange", "daemon", "import-graphify", "graphify-index", "graphify-query",
             "work-save", "work-resume")
@@ -203,23 +195,34 @@ def safe_runner(command):
     return args, bool(tail_cmd)
 
 
+def kge_launcher_size(args):
+    if args and Path(args[0]).name.casefold() in ("kge", "kge.exe"):
+        return 1
+    if len(args) >= 2 and PYTHON.fullmatch(Path(args[0]).name):
+        if Path(args[1]).parts[-3:] == (".kge", "kge", "cli.py"):
+            return 2
+        if args[1:3] == ["-m", "kge.cli"]:
+            return 3
+    return 0
+
+
 def wrapped_runner(args):
-    return (len(args) >= 5 and PYTHON.fullmatch(Path(args[0]).name)
-            and Path(args[1]).parts[-3:] == (".kge", "kge", "cli.py") and args[2:4] == ["check", "--"])
+    size = kge_launcher_size(args)
+    return bool(size and args[size:size + 2] == ["check", "--"] and len(args) > size + 2)
 
 
 def verified_runner(args):
-    return (len(args) >= 5 and PYTHON.fullmatch(Path(args[0]).name)
-            and Path(args[1]).parts[-3:] == (".kge", "kge", "cli.py") and args[2] == "verify" and "--" in args[3:])
+    size = kge_launcher_size(args)
+    return bool(size and args[size:size + 1] == ["verify"] and "--" in args[size + 1:])
 
 
 def runner_checks(args):
     if not args:
         return ()
     if wrapped_runner(args):
-        args = args[4:]
+        args = args[kge_launcher_size(args) + 2:]
     elif verified_runner(args):
-        args = args[args.index("--", 3) + 1:]
+        args = args[args.index("--", kge_launcher_size(args) + 1) + 1:]
     if not args:
         return ()
     if any(arg in ("-h", "-V") or arg.split("=", 1)[0].lower() in NON_EXECUTION_FLAGS for arg in args[1:]):
@@ -459,17 +462,22 @@ def has_current_receipt(cx, root, event, args, snapshot):
 
     from . import verification
 
-    separator = args.index("--", 3)
+    launcher_size = kge_launcher_size(args)
+    separator = args.index("--", launcher_size + 1)
     parser = verification_parser("verify", for_hook=True)
     try:
-        options, unknown = parser.parse_known_args(args[3:separator])
+        options, unknown = parser.parse_known_args(args[launcher_size + 1:separator])
         tool_input = event.get("tool_input", {})
         cwd = (root / (tool_input.get("workdir") or event.get("cwd") or ".")).resolve()
         command = tool_command(event)
         if match := re.match(r"\s*cd\s+([A-Za-z0-9_./-]+)\s+&&", command):
             cwd /= match[1]
-        installed_root = (cwd / args[1]).resolve().parents[2]
-        check_root = (cwd / options.root).resolve() if options.root is not None else installed_root
+        if options.root is not None:
+            check_root = (cwd / options.root).resolve()
+        elif launcher_size == 2:
+            check_root = (cwd / args[1]).resolve().parents[2]
+        else:
+            check_root = project.git_root(cwd)
         if unknown or check_root != root:
             return False
         receipt = verification.lookup(cx, root, db.work_scope(root), args[separator + 1:],
@@ -534,12 +542,22 @@ def stats(cx, root):
     }
 
 
-def main():
+def main(default_root=None):
     start = time.monotonic()
+    if sys.platform == "win32":
+        sys.stdin.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8")
+    if sys.argv[1:] == ["--version"]:
+        print(f"kge {__version__}")
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] in ("doctor", "setup"):
+        from . import onboarding
+
+        return onboarding.main(sys.argv[1:], source_root=default_root)
     if len(sys.argv) > 1 and (sys.argv[1].startswith("kge_") or sys.argv[1] == "hook-yaml"):
-        return yaml_main()
+        return yaml_main(default_root)
     if len(sys.argv) > 1 and sys.argv[1] in ("verify", "check-status"):
-        return verification_main()
+        return verification_main(default_root)
     if sys.argv[1:3] == ["check", "--"]:
         import subprocess
 
@@ -554,16 +572,20 @@ def main():
         # Codex's Bash hook can receive raw output without the process exit code.
         print(f"\n{CHECK_STATUS}{result}", flush=True)
         return result if result >= 0 else 128 - result
-    if len(sys.argv) == 2 and sys.argv[1] in (*HOOKS, "stats", "cochange"):
-        return run(sys.argv[1], db.ROOT, packer.DEFAULT_CAP, None, start)
-    if sys.argv[1:] == ["daemon"]:
-        return daemon_main(db.ROOT, 600)
+    if default_root is not None and len(sys.argv) == 2 and sys.argv[1] in (*HOOKS, "stats", "cochange"):
+        return run(sys.argv[1], default_root, packer.DEFAULT_CAP, None, start)
+    if default_root is not None and sys.argv[1:] == ["daemon"]:
+        return daemon_main(default_root, 600)
     import argparse
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Local repository memory for coding agents",
+        epilog="Start with 'kge doctor' and 'kge setup CLIENT'. Other commands include kge_recall, "
+               "kge_compress_session, check, verify, check-status, and --version.",
+    )
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("source", nargs="?")
-    parser.add_argument("--root", type=Path, default=db.ROOT)
+    parser.add_argument("--root", type=Path, default=default_root)
     parser.add_argument("--token-cap", type=int, default=packer.DEFAULT_CAP)
     parser.add_argument("--context-window", type=int)
     parser.add_argument("--idle-seconds", type=float, default=600)
@@ -571,8 +593,11 @@ def main():
     parser.add_argument("--kind", default="callers", choices=("callers", "callees", "tests", "impact"))
     parser.add_argument("--depth", type=int, default=1)
     parser.add_argument("--limit", type=int, default=25)
-    args = parser.parse_args()
-    root = args.root.resolve()
+    args = parser.parse_intermixed_args()
+    try:
+        root = project.resolve(args.root)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"KGE: {error}\n")
     if args.command == "daemon":
         return daemon_main(root, args.idle_seconds)
     if args.command in ("work-save", "work-resume"):
@@ -639,7 +664,7 @@ def verification_parser(command, *, for_hook=False):
     return parser
 
 
-def verification_main():
+def verification_main(default_root=None):
     from . import verification
 
     command, *arguments = sys.argv[1:]
@@ -650,8 +675,8 @@ def verification_main():
     kinds = runner_checks(argv)
     if not kinds or wrapped_runner(argv) or verified_runner(argv):
         parser.error("Expected a supported test or typecheck runner")
-    root, cwd = (options.root or db.ROOT).resolve(), Path.cwd().resolve()
     try:
+        root, cwd = project.resolve(options.root or default_root), Path.cwd().resolve()
         if command == "verify":
             return verification.verify(root, argv, kinds[0], task=options.task, cwd=cwd)
         with closing(db.connect(root)) as cx:
@@ -663,7 +688,7 @@ def verification_main():
         return 1
 
 
-def yaml_main():
+def yaml_main(default_root=None):
     import argparse
 
     try:
@@ -683,7 +708,7 @@ def yaml_main():
     subcommands = commands.add_subparsers(dest="command", required=True)
     for command in (*tools.YAML_TOOLS, "hook-yaml"):
         parser = subcommands.add_parser(command)
-        parser.add_argument("--root", type=Path, default=db.ROOT)
+        parser.add_argument("--root", type=Path, default=default_root)
         if command == "kge_recall":
             parser.add_argument("prompt")
             parser.add_argument("--max-tokens", type=int, default=recall.DEFAULT_BUDGET)
@@ -704,8 +729,8 @@ def yaml_main():
     options = vars(commands.parse_args())
     root = options.pop("root")
     command = options.pop("command")
-    client = tools.for_root(root.resolve())
     try:
+        client = tools.for_root(project.resolve(root))
         if command == "hook-yaml":
             result = client.hook(json.load(sys.stdin), options["event"])
         else:
@@ -780,13 +805,20 @@ def execute(command, root, cap, window, start, event, *, connection=None, accept
 
 
 def run(command, root, cap, window, start):
-    from . import hook_memory
+    from . import daemon, hook_memory
 
     accepted = []
     try:
         event = ({} if command in ("stats", "cochange") else json.loads(_fast_payload)
                  if _fast_payload is not None else json.load(sys.stdin))
-        result = execute(command, root, cap, window, start, event, accepted=accepted)
+        answer = None
+        if command in HOOKS and _fast_payload is None and (client := daemon.connect(root)):
+            answer = daemon.forward(client, command, cap, window, event)
+        if answer is None:
+            result = execute(command, root, cap, window, start, event, accepted=accepted)
+        else:
+            result = answer["result"]
+            accepted = [True] if answer.get("retry_accepted") else []
         result = hook_memory.finish(command, root, event, result, cap, window,
                                     retry_accepted=bool(accepted))
     except (OSError, ValueError, sqlite3.Error) as error:
@@ -797,4 +829,4 @@ def run(command, root, cap, window, start):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(db.ROOT if _source_script else None))

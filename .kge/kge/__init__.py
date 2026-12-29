@@ -1,1 +1,3 @@
-"""KGE v2 repository memory for Codex and MCP clients."""
+"""Local repository memory for coding agents."""
+
+__version__ = "2.1.0"
