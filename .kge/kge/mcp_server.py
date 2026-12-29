@@ -14,12 +14,24 @@ if _source_script:
 
 from . import __version__, db, graph, packer, project, verifier
 
-YAML_TOOLS = ("kge_recall", "kge_get", "kge_compress_session", "kge_link", "kge_alias")
+YAML_TOOLS = (
+    "kge_recall", "kge_get", "kge_save", "kge_label", "kge_labels",
+    "kge_reindex", "kge_compress_session", "kge_link", "kge_alias",
+)
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TEXT = {"type": "string"}
+STR_LIST = {"type": "array", "items": TEXT}
 UNIT = {"type": "number", "minimum": 0, "maximum": 1}
 MIN_BUDGET = packer.est_tokens(json.dumps({}))
 BUDGET = {"type": "integer", "minimum": MIN_BUDGET, "maximum": 4096}
+RESOURCES = [
+    {
+        "uri": "kge://keywords",
+        "name": "KGE Keywords Directory",
+        "description": "Compact directory of saved keywords, labels, and file anchors.",
+        "mimeType": "text/plain",
+    }
+]
 TOOLS = {
     "kge_expand": ("Read a node, inherited directives, live staleness and incident links.",
                    {"slug": TEXT, "max_tokens": BUDGET}, ("slug",)),
@@ -40,12 +52,26 @@ TOOLS = {
     "kge_session_close": ("Save a compact session decision and decay untouched nodes.",
                           {"session_id": TEXT, "anchors": {"type": "array", "items": TEXT, "maxItems": 8},
                            "delta": TEXT}, ("session_id", "anchors", "delta")),
-    "kge_recall": ("Recall relevant decisions, failed approaches, and pins within a YAML context budget.",
-                   {"prompt": TEXT, "max_tokens": {"type": "integer", "minimum": 1, "maximum": 4096}},
+    "kge_recall": ("Recall relevant decisions, failed approaches, labels, and pins within a YAML context budget.",
+                   {"prompt": TEXT, "max_tokens": {"type": "integer", "minimum": 1, "maximum": 4096},
+                    "labels": STR_LIST, "match_all": {"type": "boolean"}},
                    ("prompt",)),
-    "kge_get": ("Read a keyword or pin with its full notes, history, and live anchor status.", {"keyword": TEXT}, ("keyword",)),
+    "kge_get": ("Read a keyword or pin with its full notes, labels, history, and live anchor status.",
+                {"keyword": TEXT}, ("keyword",)),
+    "kge_save": ("Save or update a short mnemonic keyword directly with ok/fail notes, anchor, labels, and aliases.",
+                 {"keyword": TEXT, "ok": TEXT, "fail": TEXT, "where": TEXT,
+                  "labels": STR_LIST, "aliases": STR_LIST, "kind": TEXT,
+                  "replace_labels": {"type": "boolean"}, "score": UNIT},
+                 ("keyword",)),
+    "kge_label": ("Add, remove, or replace labels on a saved YAML keyword.",
+                  {"keyword": TEXT, "action": {"enum": ["add", "rm", "set"]}, "labels": STR_LIST},
+                  ("keyword", "action", "labels")),
+    "kge_labels": ("List all labels with hot, archived, and SQLite counts.", {}, ()),
+    "kge_reindex": ("Incrementally build or refresh semantic embeddings in SQLite.",
+                    {"backend": TEXT, "model": TEXT, "allow_download": {"type": "boolean"}}, ()),
     "kge_compress_session": ("Distill a coding transcript, Git patch, Markdown decision log, or labeled facts.",
-                             {"session_id": TEXT, "source_path_or_text": TEXT},
+                             {"session_id": TEXT, "source_path_or_text": TEXT,
+                              "keyword": TEXT, "labels": STR_LIST},
                              ("session_id", "source_path_or_text")),
     "kge_alias": ("Map a prompt phrase to a YAML keyword.",
                   {"phrase": TEXT, "keyword": TEXT}, ("phrase", "keyword")),
@@ -105,8 +131,18 @@ def call_tool(cx, root, name, args):
                     "PyYAML is required for YAML memory tools: python3 -m pip install -r .kge/requirements.txt"
                 ) from error
             raise
-        value = getattr(tools.for_root(root), name)(**args)
-        return {"memory": value} if name == "kge_recall" else value
+        client = tools.for_root(root)
+        if name == "kge_recall":
+            value = client.kge_recall(**args, allow_semantic_load=True)
+            return {"memory": value}
+        if name == "kge_save":
+            call_args = dict(args)
+            if "labels" in call_args:
+                call_args["labels_list"] = call_args.pop("labels")
+            return client.kge_save(**call_args)
+        if name == "kge_label":
+            return client.kge_label(args["keyword"], args["action"], args["labels"])
+        return getattr(client, name)(**args)
     if cx is None:
         with closing(db.connect(root)) as connection:
             result = call_tool(connection, root, name, args)
@@ -227,12 +263,30 @@ def dispatch(cx, root, request):
         return rpc_error(request_id, -32602, "Invalid params")
     if method == "initialize":
         version = params.get("protocolVersion")
-        result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
-                  "capabilities": {"tools": {}}, "serverInfo": {"name": "kge", "version": __version__}}
+        result = {
+            "protocolVersion": version if version in VERSIONS else VERSIONS[0],
+            "capabilities": {"tools": {}, "resources": {}},
+            "serverInfo": {"name": "kge", "version": __version__},
+        }
     elif method == "ping":
         result = {}
     elif method == "tools/list":
         result = {"tools": list_tools()}
+    elif method == "resources/list":
+        result = {"resources": RESOURCES}
+    elif method == "resources/read":
+        uri = params.get("uri")
+        if uri != "kge://keywords":
+            return rpc_error(request_id, -32002, "Resource not found")
+        try:
+            from . import tools
+
+            text = tools.for_root(root).kge_directory()
+        except ModuleNotFoundError as error:
+            if error.name == "yaml":
+                return rpc_error(request_id, -32603, "PyYAML is required for kge://keywords")
+            raise
+        result = {"contents": [{"uri": uri, "mimeType": "text/plain", "text": text}]}
     elif method == "tools/call":
         name = params.get("name")
         if not isinstance(name, str) or name not in TOOLS:

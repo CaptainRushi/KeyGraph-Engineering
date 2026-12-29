@@ -10,9 +10,12 @@ import re
 import sqlite3
 import stat
 
-from . import db, distiller, recall, yaml_store
+from . import db, distiller, graph, labels, recall, yaml_store
 
-YAML_TOOLS = ("kge_recall", "kge_get", "kge_compress_session", "kge_link", "kge_alias")
+YAML_TOOLS = (
+    "kge_recall", "kge_get", "kge_save", "kge_label", "kge_labels",
+    "kge_reindex", "kge_semantic_status", "kge_compress_session", "kge_link", "kge_alias",
+)
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 TRANSCRIPT_PROBE_BYTES = 64 * 1024
 HOOK_TRANSCRIPT_BYTES = 1024 * 1024
@@ -168,34 +171,166 @@ class Tools:
                 return _read_regular_file(resolved), rel.as_posix()
         return source, ""
 
-    def kge_recall(self, prompt, max_tokens=recall.DEFAULT_BUDGET, *, include_pins=True):
+    def _all_memory(self):
         hot, cold = self.store.load(), self.store.load(archive=True)
-        memory = {section: cold[section] | hot[section] for section in yaml_store.SECTIONS}
-        pins = {}
-        if include_pins and isinstance(prompt, str):
-            try:
-                pins = self._recall_pins(prompt)
-            except sqlite3.Error:
-                # Older or unavailable SQLite stores do not prevent explicit YAML recall.
-                pass
-        return recall.recall(memory, prompt, self.root, max_tokens, pins=pins)
+        return {section: cold[section] | hot[section] for section in yaml_store.SECTIONS}
 
-    def _recall_pins(self, prompt):
-        from . import compiler, graph
-
+    def _semantic_hits(self, prompt, *, allowed_keys=None, allow_load=False, min_cosine=None, cx=None):
         database = self.root / ".kge" / "memory.sqlite"
         if not database.is_file() or database.is_symlink():
-            return {}
+            return None
+        from . import embeddings, semantic_index
+
+        embedder = embeddings.get_backend(self.root, allow_download=False, allow_load=allow_load)
+        if embedder is None:
+            return None
+        cleaned_prompt, _ = labels.extract_filters(prompt[:8192])
+
+        def _query(conn):
+            try:
+                has_rows = conn.execute(
+                    "SELECT 1 FROM memory_embeddings WHERE model_id=? AND source='yaml' LIMIT 1",
+                    (embedder.model_id,),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return None
+            if not has_rows:
+                return None
+            return semantic_index.search(
+                conn,
+                cleaned_prompt,
+                embedder,
+                source="yaml",
+                limit=12,
+                min_cosine=embeddings.DEFAULT_MIN_COSINE if min_cosine is None else min_cosine,
+                allowed_keys=allowed_keys,
+            )
+
+        if cx is not None:
+            return _query(cx)
+        with closing(db.connect(self.root)) as conn:
+            return _query(conn)
+
+    def _sync_embedding(self, key, node, aliases=()):
+        database = self.root / ".kge" / "memory.sqlite"
+        if not database.is_file() or database.is_symlink():
+            return
+        try:
+            from . import embeddings, semantic_index
+
+            backend, model_id = embeddings.configured(self.root)
+            if backend == "none" or not embeddings.is_warm(backend, model_id):
+                return
+            embedder = embeddings.get_backend(self.root, allow_download=False, allow_load=False)
+            if embedder is None:
+                return
+            text = semantic_index.build_text(key, node, aliases)
+            with closing(db.connect(self.root)) as cx:
+                semantic_index.upsert_single(cx, "yaml", key, text, embedder)
+        except (OSError, ValueError, sqlite3.Error, RuntimeError):
+            pass
+
+    def _connect_readonly(self, database):
+        # Skip WAL transitions and schema migrations on the hot recall path.
+        cx = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=5)
+        cx.row_factory = sqlite3.Row
+        return cx
+
+    def kge_recall(
+        self,
+        prompt,
+        max_tokens=recall.DEFAULT_BUDGET,
+        *,
+        include_pins=True,
+        labels=None,
+        match_all=False,
+        use_semantic=None,
+        allow_semantic_load=False,
+        min_cosine=None,
+    ):
+        memory = self._all_memory()
+        pins = {}
+        semantic_hits = None
+        database = self.root / ".kge" / "memory.sqlite"
+        want_pins = include_pins and isinstance(prompt, str)
+        want_sem = isinstance(prompt, str) and use_semantic is not False
+        if (want_pins or want_sem) and database.is_file() and not database.is_symlink():
+            try:
+                with closing(self._connect_readonly(database)) as cx:
+                    if want_pins:
+                        try:
+                            pins = self._recall_pins(prompt, cx=cx)
+                        except sqlite3.Error:
+                            # Older or unavailable SQLite stores do not prevent explicit YAML recall.
+                            pass
+                    if want_sem:
+                        try:
+                            allowed = None
+                            if labels:
+                                from . import labels as label_mod
+
+                                req = label_mod.clean_labels(labels, strict=False)
+                                allowed = {
+                                    key for key, node in memory["keywords"].items()
+                                    if label_mod.matches(node.get("labels", ()), req, match_all=match_all)
+                                }
+                            semantic_hits = self._semantic_hits(
+                                prompt,
+                                allowed_keys=allowed,
+                                allow_load=bool(allow_semantic_load or use_semantic),
+                                min_cosine=min_cosine,
+                                cx=cx,
+                            )
+                        except (OSError, ValueError, sqlite3.Error, RuntimeError):
+                            semantic_hits = None
+            except sqlite3.Error:
+                pass
+        return recall.recall(
+            memory,
+            prompt,
+            self.root,
+            max_tokens,
+            pins=pins,
+            semantic_hits=semantic_hits,
+            label_filter=labels,
+            match_all=match_all,
+        )
+
+    def _recall_pins(self, prompt, *, cx=None):
+        from . import compiler
+
+        if cx is None:
+            database = self.root / ".kge" / "memory.sqlite"
+            if not database.is_file() or database.is_symlink():
+                return {}
+            with closing(db.connect(self.root)) as conn:
+                return self._recall_pins(prompt, cx=conn)
         scope = db.branch(self.root)
-        with closing(db.connect(self.root)) as cx:
-            compiled = compiler.compile_prompt(cx, prompt, scope, record_hits=False)
-            keywords = [key for key in compiled.keywords if not key.startswith("hint:")][:recall.MAX_RESULTS]
-            return {
-                node.slug: {"where": node.where_ref, "ok": node.ok_note, "fail": node.fail_note,
-                            "out": node.out_tokens, "stale": node.stale, "shifted": node.status == "SHIFTED"}
-                for node in graph.activate(cx, self.root, keywords, scope=scope, read_only=True)
-                if not node.slug.startswith("hint:")
+        compiled = compiler.compile_prompt(cx, prompt, scope, record_hits=False)
+        keywords = [key for key in compiled.keywords if not key.startswith("hint:")][:recall.MAX_RESULTS]
+        pin_labels = {}
+        if keywords:
+            placeholders = ",".join("?" for _ in keywords)
+            for row in cx.execute(f"SELECT slug, labels FROM nodes WHERE slug IN ({placeholders})", keywords):
+                try:
+                    parsed = json.loads(row["labels"]) if row["labels"] else []
+                    if isinstance(parsed, list) and parsed:
+                        pin_labels[row["slug"]] = parsed
+                except ValueError:
+                    pass
+        return {
+            node.slug: {
+                "where": node.where_ref,
+                "ok": node.ok_note,
+                "fail": node.fail_note,
+                "out": node.out_tokens,
+                "stale": node.stale,
+                "shifted": node.status == "SHIFTED",
+                **({"labels": pin_labels[node.slug]} if node.slug in pin_labels else {}),
             }
+            for node in graph.activate(cx, self.root, keywords, scope=scope, read_only=True)
+            if not node.slug.startswith("hint:")
+        }
 
     def kge_get(self, keyword):
         if not isinstance(keyword, str):
@@ -221,12 +356,17 @@ class Tools:
                 session = cold["sessions"].get(sid)
             if session and session.get("delta"):
                 sessions[sid] = session["delta"]
-        return {"keyword": key, **node, "stale": False, "shifted": False,
-                **recall.anchor_status(node, self.root), "sessions": sessions}
+        return {
+            "keyword": key,
+            **node,
+            "labels": list(node.get("labels", ())),
+            "stale": False,
+            "shifted": False,
+            **recall.anchor_status(node, self.root),
+            "sessions": sessions,
+        }
 
     def _get_pin(self, keyword):
-        from . import graph
-
         database = self.root / ".kge" / "memory.sqlite"
         if not database.is_file() or database.is_symlink():
             return {}
@@ -241,28 +381,310 @@ class Tools:
                 node = graph.expand(cx, self.root, key, scope, read_only=True)
             except ValueError:
                 return {}
+            pin_labels = []
+            row = cx.execute("SELECT labels FROM nodes WHERE slug=?", (node.slug,)).fetchone()
+            if row and row["labels"]:
+                try:
+                    parsed = json.loads(row["labels"])
+                    if isinstance(parsed, list):
+                        pin_labels = parsed
+                except ValueError:
+                    pass
         if node.slug.startswith("hint:"):
             return {}
-        return {"keyword": node.slug, "where": node.where_ref, "ok": node.ok_note, "fail": node.fail_note,
-                "out": node.out_tokens, "stale": node.stale, "shifted": node.status == "SHIFTED", "source": "sqlite"}
+        return {
+            "keyword": node.slug,
+            "where": node.where_ref,
+            "ok": node.ok_note,
+            "fail": node.fail_note,
+            "out": node.out_tokens,
+            "labels": pin_labels,
+            "stale": node.stale,
+            "shifted": node.status == "SHIFTED",
+            "source": "sqlite",
+        }
 
-    def kge_compress_session(self, session_id, source_path_or_text, *, final_message="", last_turn=False,
-                             lock_timeout=None):
+    def kge_save(
+        self,
+        keyword,
+        *,
+        ok="",
+        fail="",
+        where="",
+        labels_list=None,
+        label=None,
+        aliases=None,
+        alias=None,
+        kind=None,
+        replace_labels=False,
+        score=0.85,
+    ):
+        key = db.slug_id(keyword)
+        if not isinstance(ok, str) or not isinstance(fail, str) or not isinstance(where, str):
+            raise ValueError("Expected text values for ok, fail, and where")
+        clean_ok = ""
+        clean_fail = ""
+        if ok.strip():
+            clean_ok = distiller._short(ok)
+            if not clean_ok:
+                raise ValueError("Rejected secret or private text in ok note")
+        if fail.strip():
+            clean_fail = distiller._short(fail)
+            if not clean_fail:
+                raise ValueError("Rejected secret or private text in fail note")
+        if not clean_ok and not clean_fail and not where.strip():
+            raise ValueError("Provide at least one of ok, fail, or where")
+        score = db.unit_number(score)
+        norm_where = ""
+        digest = ""
+        line_h = ""
+        window_h = ""
+        if where.strip():
+            norm_where = db.path_ref(where.strip())
+            filename = db.file_part(norm_where)
+            digest, code = recall.file_snapshot(self.root, filename, lines_needed=True)
+            line_h, window_h = graph.line_hashes(code, graph.line_number(norm_where) - 1)
+
+        explicit_raw = []
+        if labels_list is not None:
+            explicit_raw.extend(labels.clean_labels(labels_list))
+        if label is not None:
+            explicit_raw.extend(labels.clean_labels(label))
+        if kind is not None:
+            explicit_raw.extend(labels.clean_labels(kind))
+        explicit_tags = labels.clean_labels(explicit_raw)
+
+        alias_phrases = []
+        for raw_group in (aliases, alias):
+            if raw_group is None:
+                continue
+            items = [raw_group] if isinstance(raw_group, str) else list(raw_group)
+            for item in items:
+                if not isinstance(item, str) or len(item) > 120 or not distiller._short(item, 120):
+                    raise ValueError(f"Expected a visible alias phrase up to 120 chars: {item!r}")
+                norm_phrase = recall.normalize(item)
+                if norm_phrase:
+                    alias_phrases.append(norm_phrase)
+
+        with self.store.edit() as (hot, cold):
+            previous = hot["keywords"].get(key) or cold["keywords"].get(key, {})
+            if replace_labels:
+                node_labels = explicit_tags
+            elif explicit_tags:
+                node_labels = labels.clean_labels([*previous.get("labels", ()), *explicit_tags])
+            else:
+                inferred = labels.auto_label(where=norm_where or previous.get("where", ""), ok=clean_ok, fail=clean_fail)
+                node_labels = labels.clean_labels([*previous.get("labels", ()), *inferred], strict=False)
+            node = {
+                "where": norm_where or previous.get("where", ""),
+                "hash": digest if norm_where else previous.get("hash", ""),
+                "score": max(score, previous.get("score", 0)),
+                "ok": clean_ok,
+                "fail": clean_fail,
+                "out": list(previous.get("out", ())),
+                "links": dict(previous.get("links", {})),
+                "sessions": list(previous.get("sessions", ())),
+            }
+            if norm_where:
+                if line_h:
+                    node["line_hash"] = line_h
+                    node["window_hash"] = window_h
+            else:
+                for field in ("line_hash", "window_hash"):
+                    if previous.get(field):
+                        node[field] = previous[field]
+            if node_labels:
+                node["labels"] = node_labels
+            distiller.retain_notes(node, previous)
+            hot["keywords"][key] = node
+            for phrase in alias_phrases:
+                hot["aliases"][phrase] = key
+            saved_aliases = [phrase for phrase, target in (cold["aliases"] | hot["aliases"]).items() if target == key]
+
+        self._sync_embedding(key, node, saved_aliases)
+        return {
+            "keyword": key,
+            "where": node["where"],
+            "ok": node["ok"],
+            "fail": node["fail"],
+            "labels": list(node.get("labels", ())),
+            "aliases": sorted(dict.fromkeys(alias_phrases)),
+            "stale": False,
+            "shifted": False,
+            **recall.anchor_status(node, self.root),
+        }
+
+    def kge_label(self, keyword, action, values=()):
+        if action not in ("add", "rm", "set"):
+            raise ValueError("Expected action add, rm, or set")
+        key = db.slug_id(keyword)
+        cleaned = labels.clean_labels(values)
+        with self.store.edit() as (hot, cold):
+            if key in hot["keywords"]:
+                node = hot["keywords"][key]
+            elif key in cold["keywords"]:
+                node = cold["keywords"][key]
+            else:
+                raise ValueError(f"Unknown keyword: {key}")
+            current = list(node.get("labels", ()))
+            if action == "add":
+                updated = labels.clean_labels([*current, *cleaned])
+            elif action == "rm":
+                drop = set(cleaned)
+                updated = [item for item in current if item not in drop]
+            else:
+                updated = cleaned
+            if updated:
+                node["labels"] = updated
+            else:
+                node.pop("labels", None)
+            saved_aliases = [phrase for phrase, target in (cold["aliases"] | hot["aliases"]).items() if target == key]
+            snapshot = dict(node)
+        self._sync_embedding(key, snapshot, saved_aliases)
+        return {"keyword": key, "labels": updated}
+
+    def kge_labels(self):
+        hot, cold = self.store.load(), self.store.load(archive=True)
+        counts: dict[str, dict[str, int]] = {}
+
+        def bump(tag, bucket):
+            row = counts.setdefault(tag, {"total": 0, "hot": 0, "archived": 0, "sqlite": 0})
+            row[bucket] += 1
+            row["total"] += 1
+
+        for node in hot["keywords"].values():
+            for tag in node.get("labels", ()):
+                bump(tag, "hot")
+        for node in cold["keywords"].values():
+            for tag in node.get("labels", ()):
+                bump(tag, "archived")
+        database = self.root / ".kge" / "memory.sqlite"
+        if database.is_file() and not database.is_symlink():
+            try:
+                with closing(db.connect(self.root)) as cx:
+                    for row in cx.execute("SELECT labels FROM nodes WHERE labels <> '[]' AND labels <> ''"):
+                        try:
+                            for tag in json.loads(row["labels"]):
+                                bump(tag, "sqlite")
+                        except ValueError:
+                            pass
+            except sqlite3.Error:
+                pass
+        return {
+            "labels": dict(sorted(counts.items())),
+            "total_keywords": len(hot["keywords"]) + len(cold["keywords"]),
+        }
+
+    def kge_reindex(self, *, backend=None, model=None, allow_download=True):
+        from . import embeddings, semantic_index
+
+        memory = self._all_memory()
+        embedder = embeddings.get_backend(
+            self.root, backend=backend, model=model, allow_download=allow_download, allow_load=True
+        )
+        if embedder is None:
+            chosen, model_id = embeddings.configured(self.root, backend=backend, model=model)
+            raise ValueError(f"Semantic backend {chosen!r} ({model_id or 'none'}) is unavailable or disabled")
+        with closing(db.connect(self.root)) as cx:
+            pins = {}
+            for row in cx.execute("SELECT slug, where_ref, ok_note, fail_note, labels, archive FROM nodes WHERE slug NOT LIKE 'hint:%'"):
+                ok_note, fail_note = db.notes(row)
+                try:
+                    pin_labels = json.loads(row["labels"]) if row["labels"] else []
+                except ValueError:
+                    pin_labels = []
+                pins[row["slug"]] = {
+                    "where": row["where_ref"],
+                    "ok": ok_note,
+                    "fail": fail_note,
+                    "labels": pin_labels,
+                }
+            return semantic_index.reindex(cx, memory, embedder, pins=pins)
+
+    def kge_semantic_status(self):
+        from . import semantic_index
+
+        memory = self._all_memory()
+        database = self.root / ".kge" / "memory.sqlite"
+        if database.is_file() and not database.is_symlink():
+            try:
+                with closing(db.connect(self.root)) as cx:
+                    return semantic_index.status(cx, self.root, memory)
+            except sqlite3.Error:
+                pass
+        return semantic_index.status(None, self.root, memory)
+
+    def kge_directory(self):
+        hot = self.store.load()
+        lines = []
+        for key in sorted(hot["keywords"]):
+            node = hot["keywords"][key]
+            tags = ",".join(node.get("labels", ()))
+            tag_part = f" [{tags}]" if tags else ""
+            where = node.get("where", "")
+            where_part = f" -> {where}" if where else ""
+            lines.append(f"{key}{tag_part}{where_part}")
+        database = self.root / ".kge" / "memory.sqlite"
+        if database.is_file() and not database.is_symlink():
+            try:
+                with closing(db.connect(self.root)) as cx:
+                    scope = db.branch(self.root)
+                    for row in db.anchors(cx, scope):
+                        slug = row["slug"]
+                        if slug in hot["keywords"]:
+                            continue
+                        info = cx.execute("SELECT where_ref, labels FROM nodes WHERE slug=?", (slug,)).fetchone()
+                        if info is None:
+                            continue
+                        try:
+                            lbls = json.loads(info["labels"]) if info["labels"] else []
+                        except ValueError:
+                            lbls = []
+                        tag_part = f" [{','.join(lbls)}]" if lbls else ""
+                        where_part = f" -> {info['where_ref']}" if info["where_ref"] else ""
+                        lines.append(f"{slug}{tag_part}{where_part} (sqlite)")
+            except sqlite3.Error:
+                pass
+        return "\n".join(lines)
+
+    def kge_compress_session(
+        self,
+        session_id,
+        source_path_or_text,
+        *,
+        final_message="",
+        last_turn=False,
+        lock_timeout=None,
+        keyword=None,
+        labels=None,
+    ):
         raw, source = self._read_source(source_path_or_text)
-        facts = distiller.distill(self.root, raw, final_message=final_message, last_turn=last_turn, source=source)
+        facts = distiller.distill(
+            self.root,
+            raw,
+            final_message=final_message,
+            last_turn=last_turn,
+            source=source,
+            keyword=keyword,
+            explicit_labels=labels,
+        )
         return self._save_facts(session_id, facts, lock_timeout)
 
-    def compress_stream(self, session_id, stream):
+    def compress_stream(self, session_id, stream, *, keyword=None, labels=None):
         first = stream.readline(GIT_LINE_BYTES + 1)
         if distiller.is_git_header(first.decode("utf-8-sig", errors="replace")):
             if len(first) > GIT_LINE_BYTES:
                 raise ValueError("Git patch metadata line exceeds the input limit")
-            facts = distiller.distill_git(self.root, _git_lines(stream, first))
+            facts = distiller.distill_git(
+                self.root, _git_lines(stream, first), keyword=keyword, explicit_labels=labels
+            )
             return self._save_facts(session_id, facts, None)
         raw = first + stream.read(MAX_SOURCE_BYTES + 1 - len(first))
         if len(raw) > MAX_SOURCE_BYTES:
             raise ValueError(f"Source text exceeds {MAX_SOURCE_BYTES} byte limit")
-        return self.kge_compress_session(session_id, raw.decode("utf-8-sig", errors="replace"))
+        return self.kge_compress_session(
+            session_id, raw.decode("utf-8-sig", errors="replace"), keyword=keyword, labels=labels
+        )
 
     def _save_facts(self, session_id, facts, lock_timeout):
         if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", session_id):
@@ -286,6 +708,9 @@ class Tools:
                         _edge(node, target, relationship)
                 node["out"] = list(dict.fromkeys([*node["out"], *previous.get("out", ())]))
                 node["score"] = max(node["score"], previous.get("score", 0))
+                merged_labels = sorted({*previous.get("labels", ()), *node.get("labels", ())})[:labels.MAX_LABELS]
+                if merged_labels:
+                    node["labels"] = merged_labels
                 distiller.retain_notes(node, previous)
                 if not node["where"]:
                     for field in ("where", "hash", "line_hash", "window_hash"):
@@ -331,7 +756,11 @@ class Tools:
         return {"phrase": phrase, "keyword": keyword}
 
     def hook(self, event, name, *, lock_timeout=None):
-        if not isinstance(event, dict) or event.get("hook_event_name", name) != name:
+        if not isinstance(event, dict):
+            raise ValueError("Unexpected hook payload")
+        event_name = event.get("hook_event_name", name)
+        gemini_map = {"BeforeAgent": "UserPromptSubmit", "AfterAgent": "Stop"}
+        if gemini_map.get(event_name, event_name) != name:
             raise ValueError("Unexpected hook payload")
         if name == "SessionStart":
             self.store.load()

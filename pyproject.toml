@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=6.0,<7"]
 
+[project.optional-dependencies]
+semantic = ["fastembed>=0.4"]
+
 [project.urls]
 Repository = "https://github.com/CaptainRushi/Keyword-Engineering"
 

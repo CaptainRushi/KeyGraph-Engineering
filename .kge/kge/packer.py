@@ -1,5 +1,6 @@
 """Budgeted Micro-DSL rendering. Stored notes are quoted as data."""
 
+from functools import lru_cache
 from hashlib import blake2s
 from heapq import heapify, heappop, heappush
 import math
@@ -14,11 +15,12 @@ PREFIX_CAP = 28
 ROUTINE_CAP = 56
 CHUNKS = re.compile(r"[A-Za-z]+|[0-9]+|[^A-Za-z0-9]", re.ASCII)
 PLAIN = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?[,.!?]?")
+WORD_OR_SPACE = re.compile(r"\s+|\S+")
 
 
 def character_classes(text):
     classes = {"prose": 0, "identifier": 0, "digits": 0, "punctuation": 0, "whitespace": 0, "unicode": 0}
-    for word in re.findall(r"\s+|\S+", text):
+    for word in WORD_OR_SPACE.findall(text):
         if word.isspace():
             classes["whitespace"] += len(word)
         elif PLAIN.fullmatch(word):
@@ -33,21 +35,29 @@ def character_classes(text):
     return classes
 
 
+@lru_cache(maxsize=4096)
+def _word_cost(word):
+    if word.isspace():
+        return word.count("\n") + (int(len(word) > 1) if "\n" not in word else 0)
+    if PLAIN.fullmatch(word):
+        if word.isalpha():
+            return math.ceil(len(word) / 4)
+        letters = sum(char.isalpha() for char in word)
+        return math.ceil(letters / 4) + (len(word) - letters)
+    total = 0
+    for chunk in CHUNKS.findall(word):
+        if chunk.isascii() and chunk.isalnum():
+            total += max(1, len(chunk) / 1.9)
+        else:
+            total += len(chunk.encode("utf-8", errors="replace"))
+    return total
+
+
 def est_tokens(text):
     # Spaces normally merge with words. Separators, digits and code-like runs carry more weight.
     total = 0
-    for word in re.findall(r"\s+|\S+", text):
-        if word.isspace():
-            total += word.count("\n") + (int(len(word) > 1) if "\n" not in word else 0)
-        elif PLAIN.fullmatch(word):
-            total += math.ceil(sum(char.isalpha() for char in word) / 4)
-            total += sum(not char.isalpha() for char in word)
-        else:
-            for chunk in CHUNKS.findall(word):
-                if chunk.isascii() and chunk.isalnum():
-                    total += max(1, len(chunk) / 1.9)
-                else:
-                    total += len(chunk.encode("utf-8", errors="replace"))
+    for word in WORD_OR_SPACE.findall(text):
+        total += _word_cost(word)
     return math.ceil(total)
 
 

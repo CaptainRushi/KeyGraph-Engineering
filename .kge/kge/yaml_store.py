@@ -14,6 +14,8 @@ import time
 
 import yaml
 
+from . import labels
+
 LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 VERSION = "kge-dict-v2"
@@ -105,6 +107,8 @@ def _validate_memory(data, name):
         for field in ("out", "sessions"):
             if field in node and not _is_str_list(node[field]):
                 raise ValueError(f"Invalid keyword {field} in {name}")
+        if "labels" in node and not labels.is_valid_label_list(node["labels"]):
+            raise ValueError(f"Invalid keyword labels in {name}")
         if "history" in node:
             history = node["history"]
             if not isinstance(history, list) or any(
