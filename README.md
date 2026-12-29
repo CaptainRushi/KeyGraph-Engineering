@@ -27,9 +27,9 @@ Install the package once and connect it to each Git project where you want memor
 With [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/), choose one command to install a KGE wheel in its own environment. Run the command from the directory containing the wheel.
 
 ```sh
-pipx install ./keyword_engineering-2.1.0-py3-none-any.whl
+pipx install ./keyword_engineering-2.1.1-py3-none-any.whl
 # Or use uv
-uv tool install ./keyword_engineering-2.1.0-py3-none-any.whl
+uv tool install ./keyword_engineering-2.1.1-py3-none-any.whl
 ```
 
 From a source checkout, use `pipx install .`, `uv tool install .`, or `python -m pip install .` in an activated virtual environment. Use the corresponding tool's uninstall command with the package name `keyword-engineering` to remove the installed commands. Project memory stays in each repository's `.kge/` directory.

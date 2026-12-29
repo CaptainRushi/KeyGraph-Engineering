@@ -15,7 +15,10 @@ MAX_BUDGET = 4096
 MAX_RESULTS = 5
 TOKEN = re.compile(r"[\w]+(?:[-.:/][\w]+)*")
 WORD = re.compile(r"[^\W_]+")
-IGNORED = frozenset("a an and are for from how i in is it of on or the to use was with".split())
+IGNORED = frozenset(
+    "a about an and are choose did do does for from how i in is it me of on or please tell "
+    "the to use was we what when which who why will with would you".split()
+)
 
 def normalize(text):
     return " ".join(TOKEN.findall(text.casefold()))
@@ -119,7 +122,7 @@ def _match(memory, prompt):
                 for field in ("ok", "fail"):
                     note_words = set(WORD.findall(node.get(field, "").casefold())) - IGNORED
                     overlap = len(words & note_words)
-                    if overlap >= 2 and overlap / len(words) >= 0.6:
+                    if overlap >= 2 and overlap * 2 >= len(words):
                         fuzzy[key] = max(fuzzy.get(key, 0), overlap + overlap / len(words))
 
     def rank(scores):
