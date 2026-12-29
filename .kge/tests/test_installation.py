@@ -1,5 +1,6 @@
 """Exercise the installed entry points from a separate Git project."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -108,3 +109,17 @@ class InstallationTests(unittest.TestCase):
             "command": shlex.join(["kge", "verify", "--", *check_args]),
         }, "tool_response": {"output": passed.stdout, "exit_code": 0}})
         self.assertEqual(hook("Stop", base), {})
+
+    def test_powershell_hooks_launch_an_explicit_shell_and_forward_stdin(self):
+        hooks = json.loads(self.cli("setup", "codex-hooks", "--shell", "powershell").stdout)["hooks"]
+        for event, groups in hooks.items():
+            with self.subTest(event=event):
+                entry = groups[0]["hooks"][0]
+                argv = shlex.split(entry["command"])
+                self.assertIn(argv[0], ("powershell.exe", "pwsh"))
+                self.assertEqual(argv[-2], "-EncodedCommand")
+                body = base64.b64decode(argv[-1]).decode("utf-16-le")
+                self.assertIn("[Console]::In.ReadToEnd() | &", body)
+                self.assertIn("'-m' 'kge.cli'", body)
+                self.assertIn(str(self.root).replace("'", "''"), body)
+                self.assertIn("exit $LASTEXITCODE", body)

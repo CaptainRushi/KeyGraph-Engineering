@@ -1,6 +1,7 @@
 """Check install requirements and generate project-specific agent configuration."""
 
 import argparse
+import base64
 from contextlib import closing
 import json
 import os
@@ -43,7 +44,18 @@ def command(module, source_root):
 
 
 def powershell_command(argv):
-    return "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in argv)
+    invocation = "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in argv)
+    script = (
+        "$utf8 = [System.Text.UTF8Encoding]::new($false)\n"
+        "[Console]::InputEncoding = $utf8\n"
+        "[Console]::OutputEncoding = $utf8\n"
+        "$OutputEncoding = $utf8\n"
+        f"[Console]::In.ReadToEnd() | {invocation}\n"
+        "exit $LASTEXITCODE\n"
+    )
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    executable = "powershell.exe" if os.name == "nt" else "pwsh"
+    return f"{executable} -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}"
 
 
 def configuration(client, root, source_root, shell):
@@ -55,6 +67,8 @@ def configuration(client, root, source_root, shell):
             ("PostToolUse", "hook-post-tool", 5), ("Stop", "hook-stop", 5),
         ):
             argv = [*command("cli", source_root), subcommand, "--root", str(root)]
+            if shell == "powershell":
+                timeout = 10
             entry = {"hooks": [{"type": "command", "command": join(argv), "timeout": timeout}]}
             if event == "SessionStart":
                 entry["matcher"] = "startup|resume|compact|clear"

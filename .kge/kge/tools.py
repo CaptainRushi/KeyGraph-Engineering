@@ -15,6 +15,7 @@ from . import db, distiller, recall, yaml_store
 YAML_TOOLS = ("kge_recall", "kge_get", "kge_compress_session", "kge_link", "kge_alias")
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 TRANSCRIPT_PROBE_BYTES = 64 * 1024
+HOOK_TRANSCRIPT_BYTES = 1024 * 1024
 
 
 def _open_regular_fd(path, *, max_bytes=MAX_SOURCE_BYTES):
@@ -29,7 +30,7 @@ def _open_regular_fd(path, *, max_bytes=MAX_SOURCE_BYTES):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Expected a regular file: {path.name}")
-        if info.st_size > max_bytes:
+        if max_bytes is not None and info.st_size > max_bytes:
             raise ValueError(f"Source file exceeds {max_bytes} byte limit")
         return fd
     except Exception:
@@ -44,6 +45,20 @@ def _read_regular_file(path, *, max_bytes=MAX_SOURCE_BYTES):
     if len(raw) > max_bytes:
         raise ValueError(f"Source file exceeds {max_bytes} byte limit")
     return raw.decode("utf-8", errors="replace")
+
+
+def _transcript_tail(source):
+    end = source.seek(0, os.SEEK_END)
+    start = max(0, end - HOOK_TRANSCRIPT_BYTES)
+    on_boundary = not start
+    if start:
+        source.seek(start - 1)
+        on_boundary = source.read(1) == b"\n"
+    source.seek(start)
+    raw = source.read(end - start)
+    if not on_boundary:
+        raw = raw.partition(b"\n")[2]
+    return raw.decode("utf-8-sig", errors="replace")
 
 
 def _has_symlink_below(base, target):
@@ -66,7 +81,7 @@ def _has_symlink_below(base, target):
 def _transcript_matches_root(fd, root):
     try:
         os.lseek(fd, 0, os.SEEK_SET)
-        chunk = os.read(fd, TRANSCRIPT_PROBE_BYTES).decode("utf-8", errors="replace")
+        chunk = os.read(fd, TRANSCRIPT_PROBE_BYTES).decode("utf-8-sig", errors="replace")
     except OSError:
         return False
     for line in chunk.splitlines():
@@ -272,14 +287,16 @@ class Tools:
             if memory != "{}":
                 return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": memory}}
         elif name == "Stop" and not event.get("stop_hook_active"):
-            transcript = self._hook_source(event.get("transcript_path"))
-            message = event.get("last_assistant_message") or ""
+            transcript = self._hook_transcript(event.get("transcript_path"))
+            message = event.get("last_assistant_message")
+            if not isinstance(message, str):
+                message = ""
             if transcript or message:
-                self.kge_compress_session(event.get("session_id"), transcript or message,
+                self.kge_compress_session(event.get("session_id"), (transcript or message) + "\n",
                                           final_message=message, last_turn=True, lock_timeout=lock_timeout)
         return {}
 
-    def _hook_source(self, path):
+    def _hook_transcript(self, path):
         if not isinstance(path, str) or not path or "\x00" in path:
             return None
         raw_target = Path(path) if Path(path).is_absolute() else self.root / path
@@ -298,15 +315,16 @@ class Tools:
         if raw_target.is_symlink() or _has_symlink_below(matched_root, raw_target):
             return None
         try:
-            fd = _open_regular_fd(candidate)
+            fd = _open_regular_fd(candidate, max_bytes=None)
         except (OSError, ValueError):
             return None
-        try:
-            if matched_root != self.root and not _transcript_matches_root(fd, self.root):
+        with os.fdopen(fd, "rb") as source:
+            try:
+                if matched_root != self.root and not _transcript_matches_root(fd, self.root):
+                    return None
+                return _transcript_tail(source)
+            except OSError:
                 return None
-        finally:
-            os.close(fd)
-        return candidate
 
 
 def _edge(node, target, relationship):
