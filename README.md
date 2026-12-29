@@ -27,9 +27,9 @@ Install the package once and connect it to each Git project where you want memor
 With [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/), choose one command to install a KGE wheel in its own environment. Run the command from the directory containing the wheel.
 
 ```sh
-pipx install ./keyword_engineering-2.1.2-py3-none-any.whl
+pipx install ./keyword_engineering-2.1.3-py3-none-any.whl
 # Or use uv
-uv tool install ./keyword_engineering-2.1.2-py3-none-any.whl
+uv tool install ./keyword_engineering-2.1.3-py3-none-any.whl
 ```
 
 From a source checkout, use `pipx install .`, `uv tool install .`, or `python -m pip install .` in an activated virtual environment. Use the corresponding tool's uninstall command with the package name `keyword-engineering` to remove the installed commands. Project memory stays in each repository's `.kge/` directory.
@@ -142,11 +142,11 @@ keywords:
 
 ### Save and recall repository knowledge
 
-- Use `kge_compress_session SESSION SOURCE` with labeled `Decision:`, `Failure:`, and `Out:` lines, a supported Codex or Claude JSONL transcript, or a Git patch. Use `-` to read stdin. For example, `git log -10 -p | kge kge_compress_session git-history -` extracts notes from recent commits.
-- Use `kge_recall PROMPT --max-tokens 240` for a compact slice of matching YAML notes and SQLite pins. Use `kge_alias PHRASE KEYWORD` for wording you expect to recur and `kge_get KEYWORD` for details, including an archived YAML keyword.
+- Use `kge_compress_session SESSION SOURCE` with labeled `Decision:`, `Failure:`, and `Out:` lines, a supported Codex or Claude JSONL transcript, a Markdown decision log, or a Git patch. A Markdown file path preserves section anchors. Use `-` to stream Git patches from stdin, for example `git log -p | kge kge_compress_session git-history -`.
+- Use `kge_recall PROMPT --max-tokens 240` for a compact slice of matching notes and SQLite pins. Recall searches current and archived notes and gives decision and failure text priority over extra file pointers. Use `kge_alias PHRASE KEYWORD` for recurring wording. `kge_get KEYWORD` shows the full stored notes, earlier facts, and current file-anchor status.
 - Use `kge_link SRC DST REL` to record a verified relationship. Supported relationships are `causes`, `fixes`, `depends_on`, `part_of`, and `breaks`. MCP also exposes `kge_pin`, `kge_expand`, `kge_expand_many`, `kge_learn_alias`, and `kge_session_close`. Supplying `weight` to the MCP `kge_link` tool links SQLite pins.
 
-Source paths passed as strings to the compressor must point to regular files within the repository. Use stdin for external input and keep secrets and private material out of memory. YAML recall checks up to five referenced files for staleness. Above 400 keywords, KGE moves entries scoring below 0.30 to the archive first, then uses score and age to enforce the limit.
+Source paths passed as strings to the compressor must point to regular files within the repository. Use stdin for external input and keep secrets and private material out of memory. KGE retains accepted decisions and failed approaches when a file receives new notes. Recall can excerpt those notes to meet the requested budget. YAML recall checks up to five referenced files for staleness. Above 400 keywords, KGE moves entries scoring below 0.30 to the archive first, then uses score and age. Storage limits reject oversized updates with an error so existing notes remain readable.
 
 ### Enforce output and verification rules
 

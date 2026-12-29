@@ -133,7 +133,8 @@ def pre_prompt(cx, root, event, cap, window, start):
         seen = cache.get("seen", {})
         anchors = index_anchors(cx, cache, scope)
         risk = (bool(outputs) or any(node.stale or node.kind == "dead_end" or node.slug.startswith("hint:")
-                                     for node in active)
+                                     or (node.slug in keywords and node.kind in ("decision", "invariant")
+                                         and (node.ok_note or node.fail_note)) for node in active)
                 or bool(verifier.error_signature(prompt)[0]) or cache.get("failed", False))
         emitted = {}
         packet = packer.pack(anchors, keywords, outputs, active, token_cap=cap, context_window=window,
@@ -733,12 +734,9 @@ def yaml_main(default_root=None):
         client = tools.for_root(project.resolve(root))
         if command == "hook-yaml":
             result = client.hook(json.load(sys.stdin), options["event"])
+        elif options.get("source_path_or_text") == "-":
+            result = client.compress_stream(options["session_id"], sys.stdin.buffer)
         else:
-            if options.get("source_path_or_text") == "-":
-                raw = sys.stdin.buffer.read(tools.MAX_SOURCE_BYTES + 1)
-                if len(raw) > tools.MAX_SOURCE_BYTES:
-                    raise ValueError(f"Source text exceeds {tools.MAX_SOURCE_BYTES} byte limit")
-                options["source_path_or_text"] = raw.decode("utf-8", errors="replace")
             result = getattr(client, command)(**options)
     except (OSError, ValueError) as error:
         if command != "hook-yaml":

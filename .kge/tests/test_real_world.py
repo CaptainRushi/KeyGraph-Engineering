@@ -239,8 +239,13 @@ class RealWorld(unittest.TestCase):
         keyword, entry = next(iter(yaml.safe_load(sample)["keywords"].items()))
         where = entry["where"]
         target = client.root / where.split(":", 1)[0]
-        with target.open("ab") as file:
-            file.write(b"\n")
+        lines = target.read_bytes().splitlines(keepends=True)
+        number = int(where.rsplit(":", 1)[-1])
+        if number <= len(lines):
+            lines[number - 1] = b"Changed anchor for the test\n"
+        else:
+            lines.append(b"Changed out-of-range anchor fixture\n")
+        target.write_bytes(b"".join(lines))
         result = yaml.safe_load(client.kge_recall(keyword))
         self.assertTrue(result["keywords"][keyword]["stale"])
         try:
@@ -385,8 +390,9 @@ class RealWorld(unittest.TestCase):
             self.assertEqual(client.kge_get("archived keyword")["sessions"],
                              {"archived-session": "Archive round-trip"})
             self.assertEqual(list(yaml.safe_load(client.kge_recall("readme-md"))["keywords"]),
-                             ["readme-md", "intermediate", "destination"])
-            self.assertEqual(client.kge_recall("archived keyword"), "{}")
+                             ["readme-md", "intermediate", "destination", "cold-0"])
+            archived = yaml.safe_load(client.kge_recall("archived keyword"))
+            self.assertIn("cold-0", archived["keywords"])
         print("Supplemental filters | 0 reasoning/tool-output fixture markers | "
               "400 cold keywords recovered | two-hop cyclic graph bounded", flush=True)
 

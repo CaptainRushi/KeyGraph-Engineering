@@ -24,15 +24,19 @@ PATCH_PATH = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): 
 COMMIT = re.compile(r"^commit [0-9a-f]{7,64}(?:\s|$)")
 HUNK = re.compile(r"^@@ .* \+(\d+)(?:,\d+)? @@")
 GIT_SUBJECT = re.compile(r"^Subject:\s*(.+)$")
+HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.+?)\s*$")
+SUPERSEDED = re.compile(r"^\s*(?:\*\*Status:?\*\*\s*:?|Status\s*:)\s*(?:Superseded|Deprecated|Rejected)\b", re.I)
 MAX_FILES = 12
 
 
 @dataclass
 class Facts:
     subject: str = ""
-    ok: str = ""
-    failed: str = ""
+    heading: str = ""
+    ok: list = field(default_factory=list)
+    failed: list = field(default_factory=list)
     timestamp: str = ""
+    superseded: bool = False
     paths: dict = field(default_factory=dict)
     outputs: list = field(default_factory=list)
 
@@ -70,7 +74,7 @@ def _outputs(fact, text):
             fact.outputs.append(rule)
 
 
-def _prose(fact, root, text, *, request=False, plain=False):
+def _prose(fact, root, text, *, request=False, plain=False, document=False):
     if not isinstance(text, str):
         return
     text = PRIVATE_TAG.sub("", text)
@@ -89,7 +93,11 @@ def _prose(fact, root, text, *, request=False, plain=False):
         if raw.startswith(("    ", "\t")):
             continue
         line = re.sub(r"^(?:[-*]\s+|\d+\.\s+)", "", line).lstrip("# ")
-        line = re.sub(r"^\*\*([^*]+)\*\*", r"\1", line)
+        bold = re.match(r"^\*\*([^*]+)\*\*\s*", line)
+        if bold:
+            label = bold[1].rstrip(":")
+            remainder = line[bold.end():].lstrip(": ")
+            line = f"{label}: {remainder}" if FACT.match(label + ":") else f"{label} {remainder}"
         visible = re.match(r"^(?:assistant(?: final)?|final|user)\s*:\s*(.*)$", line, re.I)
         if plain and visible:
             skip = False
@@ -111,15 +119,14 @@ def _prose(fact, root, text, *, request=False, plain=False):
             not saw_noise and re.match(r"^(?:out|output rules?)\s*:", line, re.I)
         ):
             _outputs(fact, line)
-        if request or not cue or not _short(line, 140):
+        if request or (not cue and not document) or not _short(line):
             continue
         for match in PATH_REF.finditer(line):
             _add_path(fact, root, match[1], int(match[2]))
-        note = line[cue.end():] if cue["label"] else line
-        if FAILURE.match(line):
-            fact.failed = _short(note, 120) or fact.failed
-        else:
-            fact.ok = _short(note, 140) or fact.ok
+        note = _short(line[cue.end():] if cue and cue["label"] else line)
+        target = fact.failed if FAILURE.match(line) else fact.ok
+        if note and note not in target:
+            target.append(note)
 
 
 def _tool_paths(fact, root, name, arguments):
@@ -193,25 +200,33 @@ def _jsonl(lines, root, *, final_message="", last_turn=False):
     return [fact]
 
 
+def is_git_header(line):
+    return bool(COMMIT.match(line) or line.startswith(("diff --git ", "diff --cc ", "diff --combined ")))
+
+
 def _git(lines, root):
-    facts = []
     fact = Facts()
+    body = []
     path = ""
     header = True
     for line in lines:
         if COMMIT.match(line):
             if fact.subject or fact.paths:
-                facts.append(fact)
-            fact = Facts()
+                _prose(fact, root, "\n".join(body), plain=True, document=True)
+                yield fact
+            fact, body = Facts(), []
             path = ""
             header = True
         elif header and line.startswith("Date:"):
             fact.timestamp = line.removeprefix("Date:").strip()
         elif header and (subject := GIT_SUBJECT.fullmatch(line)):
-            fact.subject = _short(subject[1], 140)
-        elif header and line.startswith("    ") and line.strip() and not fact.subject:
-            fact.subject = _short(line.strip(), 140)
-        elif line.startswith("diff --git "):
+            fact.subject = _short(subject[1])
+        elif header and line.startswith("    ") and line.strip():
+            if not fact.subject:
+                fact.subject = _short(line.strip())
+            else:
+                body.append(line[4:])
+        elif is_git_header(line):
             header = False
             path = ""
         elif line.startswith("+++ b/"):
@@ -219,9 +234,40 @@ def _git(lines, root):
             _add_path(fact, root, path)
         elif path and (hunk := HUNK.match(line)) and fact.paths.get(path) == f"{path}:1":
             _add_path(fact, root, path, max(1, int(hunk[1])))
+            path = ""
     if fact.subject or fact.paths:
-        facts.append(fact)
-    return facts
+        _prose(fact, root, "\n".join(body), plain=True, document=True)
+        yield fact
+
+
+def _markdown(lines, root, source):
+    fact = Facts()
+    body = []
+    fence = ""
+    for number, line in enumerate(lines, 1):
+        stripped = line.lstrip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = ""
+            continue
+        if stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+            continue
+        heading = HEADING.match(line)
+        if heading:
+            _prose(fact, root, "\n".join(body), plain=True, document=True)
+            if fact.ok or fact.failed or fact.outputs:
+                yield fact
+            fact, body = Facts(heading=_short(heading[1])), []
+            if source:
+                _add_path(fact, root, source, number)
+        elif not stripped.startswith((">", "|")):
+            if SUPERSEDED.match(line):
+                fact.superseded = True
+            body.append(line)
+    _prose(fact, root, "\n".join(body), plain=True, document=True)
+    if fact.ok or fact.failed or fact.outputs:
+        yield fact
 
 
 def _timestamp(value):
@@ -237,18 +283,47 @@ def _timestamp(value):
     return timestamp.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def distill(root, raw, *, final_message="", last_turn=False):
+def distill(root, raw, *, final_message="", last_turn=False, source=""):
     lines = raw.splitlines()
     first = next((line.lstrip() for line in lines if line.strip()), "")
     if first.startswith("{"):
         facts = _jsonl(lines, root, final_message=final_message, last_turn=last_turn)
-    elif COMMIT.match(first) or first.startswith("diff --git "):
+    elif is_git_header(first):
         facts = _git(lines, root)
+    elif not last_turn and (source.lower().endswith(".md") or sum(bool(HEADING.match(line)) for line in lines) >= 2):
+        facts = _markdown(lines, root, source)
     else:
         fact = Facts()
         _prose(fact, root, raw, plain=True)
         facts = [fact]
 
+    return _nodes(root, facts)
+
+
+def distill_git(root, lines):
+    return _nodes(root, _git(lines, root))
+
+
+def retain_notes(node, previous):
+    """Preserve superseded facts while keeping the latest fields available to existing clients."""
+    history = [*previous.get("history", ()), *node.get("history", ())]
+    changed = any(node.get(field) and node[field] != previous.get(field) for field in ("ok", "fail", "where"))
+    older = {field: previous[field] for field in ("ok", "fail") if changed and previous.get(field)}
+    if older:
+        if previous.get("where"):
+            older["where"] = previous["where"]
+        older.update({field: previous[field] for field in ("hash", "line_hash", "window_hash") if previous.get(field)})
+        if previous.get("sessions"):
+            older["session"] = previous["sessions"][0]
+        if older not in history:
+            history.insert(0, older)
+    if history:
+        node["history"] = history
+    for field in ("ok", "fail"):
+        node[field] = node.get(field) or previous.get(field, "")
+
+
+def _nodes(root, facts):
     keywords = {}
     aliases = {}
     @lru_cache(maxsize=4)
@@ -258,30 +333,40 @@ def distill(root, raw, *, final_message="", last_turn=False):
     delta = ""
     timestamp = ""
     for fact in facts:
-        note = fact.subject or fact.ok
-        if not (note or fact.failed or fact.paths or fact.outputs):
+        note = "\n".join(filter(None, (fact.subject, *fact.ok)))
+        failure = "\n".join(fact.failed)
+        if not (note or failure or fact.paths or fact.outputs):
             continue
-        delta = delta or note or fact.failed or "Recorded file anchors and output rules"
+        delta = delta or note or failure or "Recorded file anchors and output rules"
         timestamp = timestamp or fact.timestamp
         paths = list(fact.paths.values()) or [""]
-        primary = slug(fact.subject) if fact.subject else ""
+        primary = slug(fact.subject or fact.heading)
         cohort = []
         for index, where in enumerate(paths):
             filename = where.split(":", 1)[0]
-            topic = slug(filename) if filename else slug(note or fact.failed)
+            topic = slug(filename) if filename else slug(note or failure)
             key = (primary if index == 0 and primary else topic) or "output-rules"
+            if fact.heading and key in keywords and index == 0:
+                # Preserve sections with the same heading, including repeated ADR numbers.
+                suffix = f"-{graph.line_number(where) or len(keywords) + 1}"
+                key = key[:96 - len(suffix)].rstrip("-") + suffix
             cohort.append(key)
-            if key in keywords:
-                continue
             digest, code = snapshot(filename) if filename else ("", [])
             line, window = graph.line_hashes(code, graph.line_number(where) - 1)
             node = {
                 "where": where, "hash": digest,
-                "score": 0.65 if note or fact.failed else 0.25,
-                "ok": note, "fail": fact.failed, "out": fact.outputs, "links": {}, "sessions": [],
+                "score": 0.65 if note or failure else 0.25,
+                "ok": note, "fail": failure, "out": fact.outputs, "links": {}, "sessions": [],
             }
             if line:
                 node.update(line_hash=line, window_hash=window)
+            if fact.superseded:
+                node["superseded"] = True
+            previous = keywords.get(key, {})
+            retain_notes(node, previous)
+            node["score"] = max(node["score"], previous.get("score", 0))
+            node["links"] = previous.get("links", {})
+            node["out"] = list(dict.fromkeys([*node["out"], *previous.get("out", ())]))
             keywords[key] = node
             if filename:
                 aliases.setdefault(normalize(filename), key)

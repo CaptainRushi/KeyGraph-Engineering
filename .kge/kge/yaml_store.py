@@ -105,6 +105,13 @@ def _validate_memory(data, name):
         for field in ("out", "sessions"):
             if field in node and not _is_str_list(node[field]):
                 raise ValueError(f"Invalid keyword {field} in {name}")
+        if "history" in node:
+            history = node["history"]
+            if not isinstance(history, list) or any(
+                not isinstance(note, dict) or any(not isinstance(value, str) for value in note.values())
+                for note in history
+            ):
+                raise ValueError(f"Invalid keyword history in {name}")
         if "links" in node:
             links = node["links"]
             if not isinstance(links, dict) or any(
@@ -236,12 +243,18 @@ def _locked(path, timeout=None):
         yield
 
 
-def _replace(path, memory):
+def _encode(path, memory):
     try:
         contents = json.dumps(memory, ensure_ascii=True, allow_nan=False, indent=2) + "\n"
     except (TypeError, ValueError):
         # Preserve safe YAML values in unknown fields from existing hand-edited snapshots.
         contents = dump(memory)
+    if len(contents.encode("utf-8")) > MAX_YAML_BYTES:
+        raise ValueError(f"KGE YAML exceeds size limit in {path.name}; existing notes were preserved")
+    return contents
+
+
+def _replace(path, contents):
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(temp_name)
     try:
@@ -331,21 +344,7 @@ class Store:
                     cold["keywords"][keyword] = hot["keywords"].pop(keyword)
 
             if len(cold["keywords"]) > COLD_LIMIT:
-                drop = len(cold["keywords"]) - COLD_LIMIT
-                oldest = sorted(
-                    cold["keywords"],
-                    key=lambda key: (cold["keywords"][key].get("score", 0),
-                                     _latest_ts(cold["keywords"][key], cold["sessions"], hot["sessions"]), key),
-                )[:drop]
-                for keyword in oldest:
-                    cold["keywords"].pop(keyword, None)
-                for phrase, keyword in list(cold["aliases"].items()):
-                    if keyword not in cold["keywords"] and keyword not in hot["keywords"]:
-                        del cold["aliases"][phrase]
-                referenced_cold = {sid for node in cold["keywords"].values() for sid in node.get("sessions", ())}
-                for sid in list(cold["sessions"]):
-                    if sid not in referenced_cold:
-                        del cold["sessions"][sid]
+                raise ValueError(f"KGE archive reached {COLD_LIMIT} keywords; existing notes were preserved")
 
             for phrase, keyword in list(cold["aliases"].items()):
                 if keyword in hot["keywords"]:
@@ -363,10 +362,12 @@ class Store:
                 del hot["sessions"][sid]
 
             # Publish the destination of archived entries before removing their hot copies.
-            if cold != cold_before:
-                _replace(self.archive_path, cold)
-            if hot != hot_before:
-                _replace(self.path, hot)
+            cold_update = _encode(self.archive_path, cold) if cold != cold_before else None
+            hot_update = _encode(self.path, hot) if hot != hot_before else None
+            if cold_update is not None:
+                _replace(self.archive_path, cold_update)
+            if hot_update is not None:
+                _replace(self.path, hot_update)
 
     def save(self, changes):
         """Merge a patch by keyword, alias and session ID under the writer lock."""
