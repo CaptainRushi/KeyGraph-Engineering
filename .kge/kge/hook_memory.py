@@ -3,7 +3,7 @@
 import sys
 
 
-def _with_session_memory(client, prompt, packet, cap):
+def _with_session_memory(client, prompt, packet, cap, *, warm_semantic=False):
     from . import packer, recall
 
     lines = packet.splitlines()
@@ -17,7 +17,7 @@ def _with_session_memory(client, prompt, packet, cap):
     budget = min(recall.DEFAULT_BUDGET, cap - packer.est_tokens("\n".join((*required, label))) - 1)
     if budget < 1:
         return packet
-    memory = client.kge_recall(prompt, budget, include_pins=False)
+    memory = client.kge_recall(prompt, budget, include_pins=False, allow_semantic_load=warm_semantic)
     if not memory or memory == "{}":
         return packet
     tail = [label, memory]
@@ -32,7 +32,7 @@ def _with_session_memory(client, prompt, packet, cap):
     return result if packer.est_tokens(result) <= cap else packet
 
 
-def finish(command, root, event, result, cap, window, *, retry_accepted=False):
+def finish(command, root, event, result, cap, window, *, retry_accepted=False, warm_semantic=False):
     prompt = command == "hook-pre-prompt" and any(
         (root / ".kge" / name).is_file() for name in ("memory.yaml", "archive.yaml")
     )
@@ -58,6 +58,7 @@ def finish(command, root, event, result, cap, window, *, retry_accepted=False):
             cap = min(cap, int(window * 0.15)) if window is not None else cap
             response["additionalContext"] = _with_session_memory(
                 client, event.get("prompt") or "", response["additionalContext"], cap,
+                warm_semantic=warm_semantic,
             )
     except (OSError, ValueError) as error:
         print(f"KGE: session memory unavailable: {error}", file=sys.stderr)

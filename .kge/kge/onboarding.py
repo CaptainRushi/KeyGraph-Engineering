@@ -13,10 +13,21 @@ import sys
 
 from . import __version__, project
 
-CLIENTS = ("cli", "codex", "codex-hooks", "claude", "cursor", "gemini", "vscode", "opencode", "mcp")
+CLIENTS = (
+    "cli", "codex", "codex-hooks", "claude", "claude-hooks", "cursor",
+    "gemini", "gemini-hooks", "vscode", "opencode", "mcp", "rules",
+)
+RULES_BLOCK = """## KGE memory
+
+- Call `kge_recall` automatically when a prompt mentions saved keywords (`#keyword`, bare slugs, or aliases) or before editing an unfamiliar area.
+- Filter by category with `label:security`, `label:billing`, etc. (or `--label` on the CLI) when narrowing results.
+- Re-read any file flagged `stale: true` before trusting historical notes; `shifted: true` shows the relocated line.
+- After fixing a bug, making a decision, or hitting a dead end, call `kge_save` with a short memorable keyword, `ok`/`fail` notes, `--where file:line`, and labels so future sessions recall it instantly.
+- Read `kge://keywords` (or run `kge labels`) to discover saved keywords and categories.
+"""
 LOCAL_FILES = (
     "/.kge/memory.sqlite", "/.kge/memory.sqlite-*", "/.kge/memory.yaml", "/.kge/archive.yaml",
-    "/.kge/memory.lock", "/.kge/hook.sock", "/.kge/.*.yaml.*.tmp",
+    "/.kge/memory.lock", "/.kge/hook.sock", "/.kge/.*.yaml.*.tmp", "/.kge/config.json",
 )
 
 
@@ -59,8 +70,10 @@ def powershell_command(argv):
 
 
 def configuration(client, root, source_root, shell):
+    join = powershell_command if shell == "powershell" else shlex.join
+    if client == "rules":
+        return RULES_BLOCK
     if client == "codex-hooks":
-        join = powershell_command if shell == "powershell" else shlex.join
         hooks = {}
         for event, subcommand, timeout in (
             ("SessionStart", "hook-session-start", 3), ("UserPromptSubmit", "hook-pre-prompt", 3),
@@ -74,6 +87,25 @@ def configuration(client, root, source_root, shell):
                 entry["matcher"] = "startup|resume|compact|clear"
             hooks[event] = [entry]
         return {"hooks": hooks}
+    if client == "claude-hooks":
+        hooks = {}
+        for event, hook_event, timeout in (
+            ("UserPromptSubmit", "UserPromptSubmit", 5),
+            ("Stop", "Stop", 10),
+        ):
+            argv = [*command("cli", source_root), "hook-yaml", hook_event, "--root", str(root)]
+            hooks[event] = [{"hooks": [{"type": "command", "command": join(argv), "timeout": timeout}]}]
+        return {"hooks": hooks}
+    if client == "gemini-hooks":
+        # Gemini CLI hook timeouts are specified in milliseconds and events are BeforeAgent/AfterAgent.
+        hooks = {}
+        for event, hook_event, timeout_ms in (
+            ("BeforeAgent", "UserPromptSubmit", 5000),
+            ("AfterAgent", "Stop", 10000),
+        ):
+            argv = [*command("cli", source_root), "hook-yaml", hook_event, "--root", str(root)]
+            hooks[event] = [{"matcher": "", "hooks": [{"type": "command", "command": join(argv), "timeout": timeout_ms}]}]
+        return {"hooks": hooks}
     executable, *args = [*command("mcp_server", source_root), "--root", str(root)]
     server = {"command": executable, "args": args}
     if client == "vscode":
@@ -81,6 +113,12 @@ def configuration(client, root, source_root, shell):
     if client == "opencode":
         return {"mcp": {"kge": {"type": "local", "command": [executable, *args], "enabled": True}}}
     return {"mcpServers": {"kge": server}}
+
+
+def _semantic_report(root):
+    from . import tools
+
+    return tools.for_root(root).kge_semantic_status()
 
 
 def doctor(root):
@@ -95,8 +133,17 @@ def doctor(root):
             cx.execute("CREATE VIRTUAL TABLE probe USING fts5(value, tokenize='trigram')")
     except sqlite3.OperationalError as error:
         raise ValueError("This Python build needs SQLite FTS5 with the trigram tokenizer") from error
-    return {"version": __version__, "python": sys.version.split()[0], "git": project.git_output(root, "--version"),
-            "sqlite": sqlite3.sqlite_version, "fts5_trigram": True, "pyyaml": yaml.__version__, "root": str(root)}
+    semantic = _semantic_report(root)
+    return {
+        "version": __version__,
+        "python": sys.version.split()[0],
+        "git": project.git_output(root, "--version"),
+        "sqlite": sqlite3.sqlite_version,
+        "fts5_trigram": True,
+        "pyyaml": yaml.__version__,
+        "root": str(root),
+        **semantic,
+    }
 
 
 def main(argv, *, source_root=None):
@@ -107,21 +154,25 @@ def main(argv, *, source_root=None):
         parser.add_argument("client", choices=CLIENTS)
         parser.add_argument("--shell", choices=("posix", "powershell"),
                             default="powershell" if os.name == "nt" else "posix",
-                            help="Shell for the generated Codex hook commands")
+                            help="Shell for the generated hook commands")
     args = parser.parse_args(rest)
     try:
         root = project.git_root(args.root or source_root)
         if action == "doctor":
             print(json.dumps(doctor(root), indent=2))
             return 0
-        exclude_memory(root)
+        if args.client != "rules":
+            exclude_memory(root)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"KGE: {error}\n")
-    print(f"KGE local memory is excluded from Git for {root}", file=sys.stderr)
+    if args.client != "rules":
+        print(f"KGE local memory is excluded from Git for {root}", file=sys.stderr)
     if args.client == "cli":
         return 0
     result = configuration(args.client, root, source_root, args.shell)
-    if args.client == "codex":
+    if args.client == "rules":
+        print(result.rstrip())
+    elif args.client == "codex":
         server = result["mcpServers"]["kge"]
         print("[mcp_servers.kge]")
         print("command = " + json.dumps(server["command"], ensure_ascii=False))

@@ -44,20 +44,35 @@ Open a terminal in the Git project the agent will work on. Run `kge doctor` to c
 | --- | --- | --- |
 | Codex | `kge setup codex` | Project `.codex/config.toml` |
 | Claude Code | `kge setup claude` | Project `.mcp.json` |
+| Claude Code hooks | `kge setup claude-hooks` | Project `.claude/settings.json` |
 | Cursor | `kge setup cursor` | Project `.cursor/mcp.json` |
 | Gemini CLI | `kge setup gemini` | Project `.gemini/settings.json` |
+| Gemini CLI hooks | `kge setup gemini-hooks` | Project `.gemini/settings.json` |
 | VS Code / Copilot | `kge setup vscode` | Project `.vscode/mcp.json` |
 | OpenCode | `kge setup opencode` | Project `opencode.json` |
+| Agent rules block | `kge setup rules` | `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/kge.mdc` |
 | Other local stdio MCP clients | `kge setup mcp` | Client's MCP settings. Use the command and argument list it prints. |
 | Terminal-only agents | `kge setup cli` | No client configuration. Run `kge` commands in the project. |
 
 Use `--root PATH` with setup to target another Git worktree. Manual MCP configuration can also launch `kge-mcp --root PATH` if the client's environment can find `kge-mcp`. For automatic recall and contract checks in Codex, merge the output of `kge setup codex-hooks` into the project's `.codex/hooks.json`. Use `--shell posix` or `--shell powershell` if your hook runner uses a different shell from the platform default. Review and trust the project settings, then check `/hooks` and `/mcp` in Codex.
 
-Ask your agent to call `kge_recall` before editing and `kge_compress_session` with a short labeled note after it verifies a decision. You can make that recurring behavior part of the project's agent instructions. Try the same workflow from the shell with a sample note.
+To enable local dense semantic search (optional; core stays PyYAML-only), install the semantic extra and build the SQLite embedding index:
 
 ```sh
-kge kge_compress_session first-note "Decision: Keep price calculations in integer cents."
-kge kge_recall "integer cents" --max-tokens 240
+python3 -m pip install 'keyword-engineering[semantic]'
+kge reindex
+kge semantic-status
+```
+
+Optional backends can be selected with `KGE_SEMANTIC_BACKEND` (`auto`, `fastembed`, `ollama`, `openai`, `none`) and `KGE_EMBED_MODEL` (or `.kge/config.json`). Save short mnemonic keywords directly with labels and aliases, inspect them with `show`, filter recall with `label:`, or discover all saved keywords via the `kge://keywords` MCP resource:
+
+```sh
+kge save pdf-font --ok "Embed JetBrains Mono with { subset: false }." --fail "Subsetting corrupts glyphs." --where lib/export/pdf-layout.ts:79 --label pdf,invariant --alias "blank pdf glyphs"
+kge show pdf-font
+kge label pdf-font add gotcha
+kge labels
+kge kge_recall "label:pdf blank glyphs" --max-tokens 240
+kge kge_compress_session first-note "Decision: Keep price calculations in integer cents." --keyword cents --label billing
 ```
 
 The installed CLI discovers the current Git project even from a subdirectory. To use the original source entry points in the KGE checkout, run `python -m pip install -r .kge/requirements.txt` to install dependencies, then run `python .kge/kge/cli.py`. The checkout's own Codex [hook configuration](.codex/hooks.json) and [MCP configuration](.codex/config.toml) continue to use those source entry points.

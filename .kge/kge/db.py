@@ -177,6 +177,21 @@ CREATE INDEX check_recent ON check_receipts(scope,task,finished);
 """
 
 
+MIGRATION_6 = """
+ALTER TABLE nodes ADD COLUMN labels TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+    source TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    text_hash TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (source, item_key, model_id)
+);
+"""
+
+
 def run_sql(cx, script):
     statement = ""
     for line in script.splitlines():
@@ -188,7 +203,7 @@ def run_sql(cx, script):
 
 def migrate(cx):
     version = cx.execute("PRAGMA user_version").fetchone()[0]
-    if version == 5:
+    if version == 6:
         return
     with write(cx):
         version = cx.execute("PRAGMA user_version").fetchone()[0]
@@ -207,8 +222,11 @@ def migrate(cx):
             version = 4
         if version == 4:
             run_sql(cx, MIGRATION_5)
-            cx.execute("PRAGMA user_version=5")
-        elif version != 5:
+            version = 5
+        if version == 5:
+            run_sql(cx, MIGRATION_6)
+            cx.execute("PRAGMA user_version=6")
+        elif version != 6:
             raise sqlite3.DatabaseError(f"Unsupported KGE database schema version {version}")
 
 

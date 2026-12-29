@@ -7,7 +7,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 
-from . import db, graph
+from . import db, graph, labels
 from .recall import file_snapshot, file_path, normalize, slug
 
 from .memory_text import NOISE, PRIVATE_FIELD, PRIVATE_MARKER, PRIVATE_TAG, short as _short
@@ -283,7 +283,7 @@ def _timestamp(value):
     return timestamp.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def distill(root, raw, *, final_message="", last_turn=False, source=""):
+def distill(root, raw, *, final_message="", last_turn=False, source="", keyword=None, explicit_labels=None):
     lines = raw.splitlines()
     first = next((line.lstrip() for line in lines if line.strip()), "")
     if first.startswith("{"):
@@ -297,11 +297,11 @@ def distill(root, raw, *, final_message="", last_turn=False, source=""):
         _prose(fact, root, raw, plain=True)
         facts = [fact]
 
-    return _nodes(root, facts)
+    return _nodes(root, facts, keyword=keyword, explicit_labels=explicit_labels)
 
 
-def distill_git(root, lines):
-    return _nodes(root, _git(lines, root))
+def distill_git(root, lines, *, keyword=None, explicit_labels=None):
+    return _nodes(root, _git(lines, root), keyword=keyword, explicit_labels=explicit_labels)
 
 
 def retain_notes(node, previous):
@@ -323,15 +323,19 @@ def retain_notes(node, previous):
         node[field] = node.get(field) or previous.get(field, "")
 
 
-def _nodes(root, facts):
+def _nodes(root, facts, *, keyword=None, explicit_labels=None):
     keywords = {}
     aliases = {}
+    forced_key = db.slug_id(keyword) if keyword else ""
+    cleaned_explicit = labels.clean_labels(explicit_labels) if explicit_labels else []
+
     @lru_cache(maxsize=4)
     def snapshot(filename):
         return file_snapshot(root, filename, lines_needed=True)
 
     delta = ""
     timestamp = ""
+    used_forced = False
     for fact in facts:
         note = "\n".join(filter(None, (fact.subject, *fact.ok)))
         failure = "\n".join(fact.failed)
@@ -345,19 +349,26 @@ def _nodes(root, facts):
         for index, where in enumerate(paths):
             filename = where.split(":", 1)[0]
             topic = slug(filename) if filename else slug(note or failure)
-            key = (primary if index == 0 and primary else topic) or "output-rules"
-            if fact.heading and key in keywords and index == 0:
-                # Preserve sections with the same heading, including repeated ADR numbers.
-                suffix = f"-{graph.line_number(where) or len(keywords) + 1}"
-                key = key[:96 - len(suffix)].rstrip("-") + suffix
+            if forced_key and index == 0 and not used_forced:
+                key = forced_key
+                used_forced = True
+            else:
+                key = (primary if index == 0 and primary else topic) or "output-rules"
+                if fact.heading and key in keywords and index == 0:
+                    # Preserve sections with the same heading, including repeated ADR numbers.
+                    suffix = f"-{graph.line_number(where) or len(keywords) + 1}"
+                    key = key[:96 - len(suffix)].rstrip("-") + suffix
             cohort.append(key)
             digest, code = snapshot(filename) if filename else ("", [])
             line, window = graph.line_hashes(code, graph.line_number(where) - 1)
+            node_labels = cleaned_explicit or labels.auto_label(where=where, ok=note, fail=failure)
             node = {
                 "where": where, "hash": digest,
                 "score": 0.65 if note or failure else 0.25,
                 "ok": note, "fail": failure, "out": fact.outputs, "links": {}, "sessions": [],
             }
+            if node_labels:
+                node["labels"] = list(node_labels)
             if line:
                 node.update(line_hash=line, window_hash=window)
             if fact.superseded:
@@ -367,6 +378,12 @@ def _nodes(root, facts):
             node["score"] = max(node["score"], previous.get("score", 0))
             node["links"] = previous.get("links", {})
             node["out"] = list(dict.fromkeys([*node["out"], *previous.get("out", ())]))
+            if cleaned_explicit:
+                merged_labels = sorted(list(dict.fromkeys([*cleaned_explicit, *previous.get("labels", ())]))[:labels.MAX_LABELS])
+            else:
+                merged_labels = sorted({*previous.get("labels", ()), *node.get("labels", ())})[:labels.MAX_LABELS]
+            if merged_labels:
+                node["labels"] = merged_labels
             keywords[key] = node
             if filename:
                 aliases.setdefault(normalize(filename), key)

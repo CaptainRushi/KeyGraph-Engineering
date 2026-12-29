@@ -61,7 +61,7 @@ def forward(client, command, cap, window, event):
     return None
 
 
-def serve(root, idle, hooks, execute, *, retry_accepted=None):
+def serve(root, idle, hooks, execute, *, retry_accepted=None, memory_applied=None):
     import sqlite3
 
     if os.name != "posix" or not hasattr(socket, "AF_UNIX"):
@@ -112,6 +112,8 @@ def serve(root, idle, hooks, execute, *, retry_accepted=None):
                         response = {"result": result}
                         if retry_accepted is not None and retry_accepted():
                             response["retry_accepted"] = True
+                        if memory_applied is not None and memory_applied():
+                            response["memory_applied"] = True
                     except (ValueError, OSError, TypeError, sqlite3.Error) as error:
                         response = {"error": str(error)}
                     try:
