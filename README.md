@@ -4,7 +4,7 @@ KeyGraph Engineering (KGE) gives coding agents local repository memory. Save a d
 
 For example, an agent investigating “penny drift” can recover why invoice totals use `Decimal`, see that rounding a float already failed, and open the exact line before editing.
 
-[Install KGE](#install-on-your-device) · [Releases and packages](#releases-and-packages) · [TractionDiff benchmark](#tractiondiff-benchmark) · [Contributors](#contributors)
+[Install KGE](#install-on-your-device) · [Releases and packages](#releases-and-packages) · [TractionDiff benchmark](#tractiondiff-benchmark) · [Contributors](#contributors) · [License](#license)
 
 ## About
 
@@ -296,3 +296,7 @@ Use `kge stats` to inspect the database or `kge cochange` to update file-pair hi
 - Thanks to **Claude Code**, **Codex**, and **Google Antigravity** for assisting with the project.
 
 See the [GitHub Contributors page](https://github.com/CaptainRushi/KeyGraph-Engineering/graphs/contributors) for commit history.
+
+## License
+
+KeyGraph Engineering is available under the [MIT License](LICENSE).
