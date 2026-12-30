@@ -101,6 +101,11 @@ def _trigrams(text):
     return {text[i:i + 3] for i in range(len(text) - 2)}
 
 
+@lru_cache(maxsize=4096)
+def _slug_trigrams(text):
+    return frozenset(_trigrams(slug(text)))
+
+
 def _stem(word, *, use_concepts=True):
     if len(word) > 5 and word.endswith("ies"):
         stem = word[:-3] + "y"
@@ -225,7 +230,14 @@ def _tier0_mentions(memory, prompt):
     return sorted(hits, key=lambda key: (*hits[key], key))
 
 
-def _bm25_rank(memory, prompt, *, exclude=(), use_concepts=True):
+_META_LABELS = frozenset({"decision", "dead-end", "dead_end", "gotcha", "file-log", "file_log"})
+_PATH_STOP = frozenset({
+    "src", "lib", "app", "test", "tests", "config", "index", "main", "route",
+    "utils", "client", "clients", "server", "ts", "tsx", "js", "jsx", "py", "sql", "css", "md",
+})
+
+
+def _bm25_rank(memory, prompt, *, exclude=(), use_concepts=True, allow_single_ka=True):
     keywords, aliases = memory["keywords"], memory["aliases"]
     query_terms = _terms(prompt, use_concepts=use_concepts)
     if not query_terms:
@@ -238,6 +250,7 @@ def _bm25_rank(memory, prompt, *, exclude=(), use_concepts=True):
     docs: dict[str, Counter] = {}
     doc_lens: dict[str, int] = {}
     doc_sets: dict[str, set[str]] = {}
+    key_alias_sets: dict[str, set[str]] = {}
     df: Counter = Counter()
     file_hits: set[str] = set()
     prompt_cf = prompt.casefold()
@@ -247,10 +260,20 @@ def _bm25_rank(memory, prompt, *, exclude=(), use_concepts=True):
         if key in exclude:
             continue
         weighted = Counter()
+        ka_terms: set[str] = set()
+        # Keep hyphenated key intact so IDENTIFIER tokens match alongside split words.
+        for term in _saved_term_tuple(key, use_concepts):
+            weighted[term] += 3
+            ka_terms.add(term)
+        alias_list = alias_lookup.get(key, ())
+        if alias_list:
+            alias_text = " ".join(alias_list)
+            for term in _saved_term_tuple(alias_text, use_concepts):
+                weighted[term] += 2
+                ka_terms.add(term)
+        domain_labels = [tag for tag in node.get("labels", ()) if tag not in _META_LABELS]
         for weight, text in (
-            (3, key.replace("-", " ")),
-            (2, " ".join(node.get("labels", ()))),
-            (2, " ".join(alias_lookup.get(key, ()))),
+            (1, " ".join(domain_labels)),
             (1, node.get("where", "")),
             (1, node.get("ok", "")),
             (1, node.get("fail", "")),
@@ -269,6 +292,7 @@ def _bm25_rank(memory, prompt, *, exclude=(), use_concepts=True):
         doc_lens[key] = sum(weighted.values())
         keys_set = set(weighted)
         doc_sets[key] = keys_set
+        key_alias_sets[key] = ka_terms
         for term in keys_set & query_terms:
             df[term] += 1
         where = node.get("where", "")
@@ -284,19 +308,24 @@ def _bm25_rank(memory, prompt, *, exclude=(), use_concepts=True):
     scores: dict[str, float] = {}
     for key, tf_map in docs.items():
         shared = doc_sets[key] & query_terms
+        ka_shared = (key_alias_sets[key] & query_terms) - _PATH_STOP
         named = sum(bool(IDENTIFIER.fullmatch(term)) for term in shared)
-        # Require substantive overlap or an exact identifier/file/single-term query to block noisy single-token hits.
-        trigram_ok = False
-        if not shared and len(query_terms) <= 2:
-            key_trigrams = _trigrams(slug(key))
-            if len(key_trigrams) >= 3 and len(key_trigrams & trigrams) / len(key_trigrams) >= 0.65:
-                trigram_ok = True
+        # Match key/alias trigrams at any prompt length (restores v2.1.3 slug/alias recovery).
+        resemblance = 0.0
+        for candidate in (key, *alias_lookup.get(key, ())):
+            cand_trigrams = _slug_trigrams(candidate)
+            if len(cand_trigrams) >= 3:
+                resemblance = max(resemblance, len(cand_trigrams & trigrams) / len(cand_trigrams))
+        trigram_ok = resemblance >= 0.65
+        rare_ka = allow_single_ka and any(len(term) >= 3 and df[term] <= max(1, n_docs // 3) for term in ka_shared)
         if not (
             len(shared) >= 2
             or named
             or key in file_hits
             or (len(query_terms) == 1 and len(shared) == 1)
             or trigram_ok
+            or (allow_single_ka and ka_shared and not exclude)
+            or rare_ka
         ):
             continue
         dl = doc_lens[key]
@@ -311,7 +340,7 @@ def _bm25_rank(memory, prompt, *, exclude=(), use_concepts=True):
         if prompt_identifiers and (prompt_identifiers & doc_sets[key]):
             score += 1.5
         if trigram_ok:
-            score += 0.5
+            score += 0.5 + resemblance
         if keywords[key].get("superseded"):
             score *= 0.35
         if score > 0:
@@ -352,7 +381,9 @@ def _match(memory, prompt, *, semantic_hits=None):
     if len(tier0) >= cap:
         return tier0[:cap], tier0
     use_concepts = semantic_hits is None
-    bm25_ranked, file_hits = _bm25_rank(memory, prompt, exclude=set(tier0), use_concepts=use_concepts)
+    bm25_ranked, file_hits = _bm25_rank(
+        memory, prompt, exclude=set(tier0), use_concepts=use_concepts, allow_single_ka=use_concepts,
+    )
     seeds = _fuse_candidates(memory, tier0, bm25_ranked, semantic_hits, file_hits, cap=cap)
     return seeds, tier0
 

@@ -34,32 +34,34 @@ def _safe_piece(text: str) -> str:
 
 
 def build_text(key: str, node: dict, aliases: tuple[str, ...] | list[str] = ()) -> str:
-    parts = [key]
-    lbls = node.get("labels") or ()
-    if lbls:
-        parts.append("Labels: " + ", ".join(lbls))
-    safe_aliases = [_safe_piece(a) for a in aliases if a]
-    safe_aliases = [a for a in safe_aliases if a]
-    if safe_aliases:
-        parts.append("Aliases: " + ", ".join(safe_aliases))
-    where = _safe_piece(node.get("where", ""))
-    if where:
-        parts.append("Anchor: " + where)
+    # Keep dense embeddings focused on natural prose and aliases; slugs, labels, and file paths
+    # compress unrelated notes toward a generic centroid (hubbing) and are handled by BM25/Tier 0.
+    parts = []
     ok = _safe_piece(node.get("ok", ""))
     if ok:
-        parts.append("Decision: " + ok)
+        parts.append(ok)
     fail = _safe_piece(node.get("fail", ""))
     if fail:
-        parts.append("Avoid: " + fail)
+        parts.append(fail)
     history_bits = []
     for entry in node.get("history", ())[:4]:
         for field in ("ok", "fail"):
             bit = _safe_piece(entry.get(field, ""))
-            if bit and bit not in history_bits:
+            if bit and bit not in parts and bit not in history_bits:
                 history_bits.append(bit)
-    if history_bits:
-        parts.append("History: " + " | ".join(history_bits))
-    return ". ".join(parts)
+    parts.extend(history_bits)
+    safe_aliases = [_safe_piece(a) for a in aliases if a]
+    safe_aliases = [a for a in safe_aliases if a]
+    if safe_aliases:
+        parts.append(", ".join(safe_aliases))
+    if not parts:
+        # Pointer-only entries still get indexed from their keyword/anchor text.
+        if key:
+            parts.append(key.replace("-", " "))
+        where = _safe_piece(node.get("where", ""))
+        if where:
+            parts.append(where)
+    return " ".join(parts)
 
 
 def text_hash(text: str) -> str:
