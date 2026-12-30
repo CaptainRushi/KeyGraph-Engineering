@@ -722,6 +722,64 @@ class BugFixRegressionsTests(unittest.TestCase):
         self.assertIn("pdf font", pointer_text)
         self.assertIn("lib/export/pdf-layout.ts:79", pointer_text)
 
+    def test_min_cosine_config_env_override_and_validation(self):
+        import os
+
+        # Default value when neither config nor env is set.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KGE_MIN_COSINE", None)
+            self.assertEqual(embeddings.configured_min_cosine(self.root), embeddings.DEFAULT_MIN_COSINE)
+            self.assertEqual(self.client.kge_semantic_status()["min_cosine"], embeddings.DEFAULT_MIN_COSINE)
+
+            # .kge/config.json semantic.min_cosine override.
+            cfg_path = self.root / ".kge" / "config.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps({"semantic": {"min_cosine": 0.58}}), encoding="utf-8")
+            self.assertEqual(embeddings.configured_min_cosine(self.root), 0.58)
+            self.assertEqual(self.client.kge_semantic_status()["min_cosine"], 0.58)
+
+            # KGE_MIN_COSINE env overrides config; explicit arg overrides both.
+            with patch.dict(os.environ, {"KGE_MIN_COSINE": "0.71"}):
+                self.assertEqual(embeddings.configured_min_cosine(self.root), 0.71)
+                self.assertEqual(embeddings.configured_min_cosine(self.root, min_cosine=0.52), 0.52)
+                self.assertEqual(self.client.kge_semantic_status()["min_cosine"], 0.71)
+
+                # _semantic_hits forwards resolved min_cosine to semantic_index.search.
+                class FakeEmbedder:
+                    name = "fake"
+                    model_id = "fake-model"
+
+                with closing(db.connect(self.root)) as cx:
+                    semantic_index.ensure_table(cx)
+                    cx.execute(
+                        "INSERT INTO memory_embeddings(source, item_key, model_id, dims, text_hash, vector, updated_at) "
+                        "VALUES ('yaml', 'alpha', 'fake-model', 2, 'h', ?, 1.0)",
+                        (embeddings.pack_vector([1.0, 0.0]),),
+                    )
+                    cx.commit()
+                    seen = {}
+
+                    def fake_search(*_args, **kwargs):
+                        seen["min_cosine"] = kwargs["min_cosine"]
+                        return []
+
+                    with (
+                        patch.object(embeddings, "get_backend", return_value=FakeEmbedder()),
+                        patch.object(semantic_index, "search", side_effect=fake_search),
+                    ):
+                        self.client._semantic_hits("hello", cx=cx)
+                    self.assertEqual(seen["min_cosine"], 0.71)
+
+            # Invalid values are rejected clearly.
+            for bad in ("bad", "-0.1", "1.5", "nan", "inf"):
+                with patch.dict(os.environ, {"KGE_MIN_COSINE": bad}):
+                    with self.assertRaises(ValueError):
+                        embeddings.configured_min_cosine(self.root)
+            for bad_cfg in (True, -0.2, 1.1, "nope"):
+                cfg_path.write_text(json.dumps({"semantic": {"min_cosine": bad_cfg}}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    embeddings.configured_min_cosine(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()
