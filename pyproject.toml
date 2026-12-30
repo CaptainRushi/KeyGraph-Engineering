@@ -14,7 +14,7 @@ dependencies = ["PyYAML>=6.0,<7"]
 semantic = ["fastembed>=0.4"]
 
 [project.urls]
-Repository = "https://github.com/CaptainRushi/Keyword-Engineering"
+Repository = "https://github.com/CaptainRushi/KeyGraph-Engineering"
 
 [project.scripts]
 kge = "kge.cli:main"

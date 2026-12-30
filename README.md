@@ -1,10 +1,14 @@
-# Keyword Engineering
+# KeyGraph Engineering
 
-Keyword Engineering (KGE) gives coding agents local repository memory. Save a decision, a failed approach, and the file that explains them. When a later prompt matches a keyword or alias, KGE returns a compact set of relevant notes and flags file references that need rechecking. It can also enforce output rules, resume unfinished work, and query an optional Graphify source index.
+KeyGraph Engineering (KGE) gives coding agents local repository memory. Save a decision, a failed approach, and the file that explains them. When a later prompt matches a keyword or alias, KGE returns a compact set of relevant notes and flags file references that need rechecking. It can also enforce output rules, resume unfinished work, and query an optional Graphify source index.
 
 For example, an agent investigating “penny drift” can recover why invoice totals use `Decimal`, see that rounding a float already failed, and open the exact line before editing.
 
-[Install KGE](#install-on-your-device) · [TractionDiff benchmark](#tractiondiff-benchmark) · [Run the repository checks](#measured-results)
+[Install KGE](#install-on-your-device) · [Releases and packages](#releases-and-packages) · [TractionDiff benchmark](#tractiondiff-benchmark) · [Contributors](#contributors)
+
+## About
+
+KGE stores memory in each Git project. Coding agents can recall past decisions, review failed approaches, and resume unfinished work from a file or line number. Connect an agent over MCP, use hooks for automatic recall, or call the CLI from a terminal.
 
 ## How it works
 
@@ -38,7 +42,7 @@ These are reported retrieval results from one repository. The study did not meas
 
 Install the package once and connect it to each Git project where you want memory. Use Git and Python 3.10+ with SQLite FTS5 and its trigram tokenizer. The Python package installs PyYAML automatically. You can use any coding agent that supports local stdio MCP or can run terminal commands.
 
-With [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/), choose one command to install a KGE wheel in its own environment. Run the command from the directory containing the wheel.
+Download the wheel from [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases). From the directory containing the wheel, install it in its own environment with [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/).
 
 ```sh
 pipx install ./keyword_engineering-2.2.0-py3-none-any.whl
@@ -254,7 +258,19 @@ In the file-edit fixture, a distant edit made the v1 anchor stale. The v2 anchor
 
 Run the full suite with `python3 -m unittest discover -s .kge/tests -v`.
 
-## Build the package
+## Releases and packages
+
+Each Python release on [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases) can distribute a wheel and source archive. Use the wheel to install the CLI and MCP server on your machine.
+
+The [GitHub container package](https://github.com/CaptainRushi/KeyGraph-Engineering/pkgs/container/keygraph-engineering) provides the core CLI with Python, Git, and PyYAML preinstalled. Run this from the root of a Git project. The image uses a bind mount so memory persists in the project. If the package is private, authenticate to `ghcr.io` with an account that has package access.
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" \
+  --mount "type=bind,source=$PWD,target=/work" \
+  ghcr.io/captainrushi/keygraph-engineering:2.2.0 doctor
+```
+
+### Build the Python package
 
 From the source checkout, run `uv build` to write the wheel and source distribution to `dist/`. Install the wheel in a clean environment and run `kge doctor` from a separate Git repository to check the installed entry point and dependencies.
 
@@ -263,3 +279,10 @@ From the source checkout, run `uv build` to write the wheel and source distribut
 The ignored files `.kge/memory.yaml` and `.kge/archive.yaml` hold active and archived notes. KGE writes JSON-compatible YAML and can still read older block-style YAML. The ignored SQLite database at `.kge/memory.sqlite` stores pins, checkpoints, receipts, and imported source data. KGE upgrades version 1 databases in place, preserves existing pins and links, and adds line-window fingerprints to eligible legacy pins on lookup.
 
 Use `kge stats` to inspect the database or `kge cochange` to update file-pair history from recent Git commits. On Linux and macOS, run `kge daemon` in a separate terminal to enable the optional Unix socket. Hooks use it when available and fall back to direct execution. The daemon exits after ten idle minutes.
+
+## Contributors
+
+- [Rushikesh Anil Bodakhe (@CaptainRushi)](https://github.com/CaptainRushi) created and maintains KeyGraph Engineering.
+- Thanks to **Claude Code**, **Codex**, and **Google Antigravity** for assisting with the project.
+
+See the [GitHub Contributors page](https://github.com/CaptainRushi/KeyGraph-Engineering/graphs/contributors) for commit history.

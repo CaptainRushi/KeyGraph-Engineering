@@ -10,7 +10,7 @@ This case study measures what an agent receives before it answers. It leaves ope
 
 | Item | Reported setup |
 | --- | --- |
-| KGE | [`111fb15`](https://github.com/CaptainRushi/Keyword-Engineering/commit/111fb15bb79ed2122b9bde4ec6bcf944a3c660ca) · [PR #12](https://github.com/CaptainRushi/Keyword-Engineering/pull/12) |
+| KGE | [`111fb15`](https://github.com/CaptainRushi/KeyGraph-Engineering/commit/111fb15bb79ed2122b9bde4ec6bcf944a3c660ca) · [PR #12](https://github.com/CaptainRushi/KeyGraph-Engineering/pull/12) |
 | Target | `CaptainRushi/TractionDiff` at `529adb5`, a Next.js, Supabase and Inngest application |
 | Retrieval set | 19 curated notes, 43 positive prompts and 15 related technical prompts with no relevant note |
 | Separate history test | 151 commits and 85.4 MB of patches |
@@ -121,7 +121,7 @@ A higher minimum cosine similarity rejects weaker semantic matches. In a **separ
 
 At 0.64, a Postgres VACUUM question retrieved a row-level security note. DNS record, React fetch and HTTP redirect questions retrieved a server-side request protection note. Kubernetes autoscaling and Go concurrency questions retrieved a rate-limit note. Six more general questions produced no false hits. Zero observed errors in a small sample does not guarantee the same result on future prompts.
 
-At [the tested revision](https://github.com/CaptainRushi/Keyword-Engineering/blob/111fb15/.kge/kge/embeddings.py), the default is 0.64. To try a stricter cutoff, set `KGE_MIN_COSINE=0.66` in the MCP server's environment before starting it or set `semantic.min_cosine` in `.kge/config.json`. The environment variable takes precedence. Test against your own paraphrases and nearby topics before adopting a cutoff.
+At [the tested revision](https://github.com/CaptainRushi/KeyGraph-Engineering/blob/111fb15/.kge/kge/embeddings.py), the default is 0.64. To try a stricter cutoff, set `KGE_MIN_COSINE=0.66` in the MCP server's environment before starting it or set `semantic.min_cosine` in `.kge/config.json`. The environment variable takes precedence. Test against your own paraphrases and nearby topics before adopting a cutoff.
 
 ## Additional checks in the report
 
