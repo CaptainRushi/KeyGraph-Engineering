@@ -63,6 +63,33 @@ def configured(root: Path | None = None, *, backend: str | None = None, model: s
     return chosen, raw_model
 
 
+def configured_min_cosine(root: Path | None = None, *, min_cosine=None) -> float:
+    if min_cosine is not None:
+        raw = min_cosine
+        source = "min_cosine"
+    else:
+        env_raw = os.environ.get("KGE_MIN_COSINE")
+        if env_raw is not None and env_raw.strip() != "":
+            raw = env_raw.strip()
+            source = "KGE_MIN_COSINE"
+        else:
+            cfg = _read_config(root)
+            if "min_cosine" in cfg and cfg["min_cosine"] is not None:
+                raw = cfg["min_cosine"]
+                source = "semantic.min_cosine"
+            else:
+                return DEFAULT_MIN_COSINE
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid {source} value {raw!r}: expected a number between 0.0 and 1.0")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Invalid {source} value {raw!r}: expected a number between 0.0 and 1.0") from error
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"Invalid {source} value {raw!r}: expected a number between 0.0 and 1.0")
+    return value
+
+
 def is_remote_backend(backend: str) -> bool:
     return backend == "openai"
 

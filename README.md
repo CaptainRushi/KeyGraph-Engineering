@@ -64,7 +64,7 @@ kge reindex
 kge semantic-status
 ```
 
-Optional backends can be selected with `KGE_SEMANTIC_BACKEND` (`auto`, `fastembed`, `ollama`, `openai`, `none`) and `KGE_EMBED_MODEL` (or `.kge/config.json`). Save short mnemonic keywords directly with labels and aliases, inspect them with `show`, filter recall with `label:`, or discover all saved keywords via the `kge://keywords` MCP resource:
+Optional backends can be selected with `KGE_SEMANTIC_BACKEND` (`auto`, `fastembed`, `ollama`, `openai`, `none`) and `KGE_EMBED_MODEL` (or `.kge/config.json`). Tune the cosine cutoff (default `0.64`) per repo via `semantic.min_cosine` in `.kge/config.json` (for example `{"semantic": {"min_cosine": 0.62}}`) or the `KGE_MIN_COSINE` environment variable (`0.0`–`1.0`; env overrides config). Save short mnemonic keywords directly with labels and aliases, inspect them with `show`, filter recall with `label:`, or discover all saved keywords via the `kge://keywords` MCP resource:
 
 ```sh
 kge save pdf-font --ok "Embed JetBrains Mono with { subset: false }." --fail "Subsetting corrupts glyphs." --where lib/export/pdf-layout.ts:79 --label pdf,invariant --alias "blank pdf glyphs"

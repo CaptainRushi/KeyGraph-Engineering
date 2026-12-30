@@ -242,6 +242,7 @@ def status(cx, root, memory: dict, *, pins: dict | None = None) -> dict:
         "model_id": model_id,
         "state": state,
         "dims": dims,
+        "min_cosine": embeddings.configured_min_cosine(root),
         "indexed_count": len(indexed_rows),
         "missing_count": missing,
         "total_items": total,

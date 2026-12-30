@@ -202,7 +202,7 @@ class Tools:
                 embedder,
                 source="yaml",
                 limit=12,
-                min_cosine=embeddings.DEFAULT_MIN_COSINE if min_cosine is None else min_cosine,
+                min_cosine=embeddings.configured_min_cosine(self.root, min_cosine=min_cosine),
                 allowed_keys=allowed_keys,
             )
 
