@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 423" width="1000" height="423" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif">
+<title id="title">How much does startup cost?</title>
+<desc id="desc">Reported median retrieval time for short keys with FastEmbed was 10.1 milliseconds via warm MCP and 878.3 milliseconds via cold CLI. Dots use a logarithmic time scale.</desc>
+<rect x="0" y="0" width="1000" height="423" rx="14" fill="#f7fafc"/>
+<text x="30" y="42" font-size="26" font-weight="700" text-anchor="start" fill="#142d43">How much does startup cost?</text>
+<text x="970" y="40" font-size="15" font-weight="700" text-anchor="end" fill="#435e71">TRACTIONDIFF   /   KGE 2.2.0</text>
+<text x="30" y="76" font-size="18" font-weight="400" text-anchor="start" fill="#435e71">Retrieval time in milliseconds on a log scale. Each step to the right takes 10× as long.</text>
+<text x="340.0" y="116" font-size="16" font-weight="700" text-anchor="middle" fill="#435e71">1</text>
+<line x1="340.0" y1="128" x2="340.0" y2="397" stroke="#dce6eb" stroke-width="1"/>
+<text x="490.0" y="116" font-size="16" font-weight="700" text-anchor="middle" fill="#435e71">10</text>
+<line x1="490.0" y1="128" x2="490.0" y2="397" stroke="#dce6eb" stroke-width="1"/>
+<text x="640.0" y="116" font-size="16" font-weight="700" text-anchor="middle" fill="#435e71">100</text>
+<line x1="640.0" y1="128" x2="640.0" y2="397" stroke="#dce6eb" stroke-width="1"/>
+<text x="790.0" y="116" font-size="16" font-weight="700" text-anchor="middle" fill="#435e71">1,000</text>
+<line x1="790.0" y1="128" x2="790.0" y2="397" stroke="#dce6eb" stroke-width="1"/>
+<text x="875" y="116" font-size="17" font-weight="700" text-anchor="end" fill="#007666">p50</text>
+<text x="970" y="116" font-size="17" font-weight="700" text-anchor="end" fill="#345ca1">p95</text>
+<text x="30" y="116" font-size="16" font-weight="700" text-anchor="start" fill="#435e71">Retrieval path</text>
+<text x="30" y="156" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Warm MCP · short keys</text>
+<line x1="340" y1="150" x2="790" y2="150" stroke="#dce6eb" stroke-width="1"/>
+<line x1="490.6" y1="146" x2="515.5" y2="154" stroke="#64798c" stroke-width="2"/>
+<circle cx="490.6" cy="146" r="5" fill="#007666"/>
+<rect x="510.5" y="149" width="10" height="10" rx="0" fill="#345ca1"/>
+<text x="875" y="156" font-size="18" font-weight="700" text-anchor="end" fill="#007666">10.1</text>
+<text x="970" y="156" font-size="18" font-weight="700" text-anchor="end" fill="#345ca1">14.8</text>
+<text x="30" y="194" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Warm MCP · Core BM25</text>
+<line x1="340" y1="188" x2="790" y2="188" stroke="#dce6eb" stroke-width="1"/>
+<line x1="492.6" y1="184" x2="527.9" y2="192" stroke="#64798c" stroke-width="2"/>
+<circle cx="492.6" cy="184" r="5" fill="#007666"/>
+<rect x="522.9" y="187" width="10" height="10" rx="0" fill="#345ca1"/>
+<text x="875" y="194" font-size="18" font-weight="700" text-anchor="end" fill="#007666">10.4</text>
+<text x="970" y="194" font-size="18" font-weight="700" text-anchor="end" fill="#345ca1">17.9</text>
+<text x="30" y="232" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Warm MCP · long keys</text>
+<line x1="340" y1="226" x2="790" y2="226" stroke="#dce6eb" stroke-width="1"/>
+<line x1="529.4" y1="222" x2="553.0" y2="230" stroke="#64798c" stroke-width="2"/>
+<circle cx="529.4" cy="222" r="5" fill="#007666"/>
+<rect x="548.0" y="225" width="10" height="10" rx="0" fill="#345ca1"/>
+<text x="875" y="232" font-size="18" font-weight="700" text-anchor="end" fill="#007666">18.3</text>
+<text x="970" y="232" font-size="18" font-weight="700" text-anchor="end" fill="#345ca1">26.3</text>
+<text x="30" y="270" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">ripgrep · subprocess</text>
+<line x1="340" y1="264" x2="790" y2="264" stroke="#dce6eb" stroke-width="1"/>
+<line x1="555.9" y1="260" x2="566.6" y2="268" stroke="#64798c" stroke-width="2"/>
+<circle cx="555.9" cy="260" r="5" fill="#007666"/>
+<rect x="561.6" y="263" width="10" height="10" rx="0" fill="#345ca1"/>
+<text x="875" y="270" font-size="18" font-weight="700" text-anchor="end" fill="#007666">27.5</text>
+<text x="970" y="270" font-size="18" font-weight="700" text-anchor="end" fill="#345ca1">32.4</text>
+<text x="30" y="308" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Prompt hook · daemon</text>
+<line x1="340" y1="302" x2="790" y2="302" stroke="#dce6eb" stroke-width="1"/>
+<line x1="629.1" y1="298" x2="632.0" y2="306" stroke="#64798c" stroke-width="2"/>
+<circle cx="629.1" cy="298" r="5" fill="#007666"/>
+<rect x="627.0" y="301" width="10" height="10" rx="0" fill="#345ca1"/>
+<text x="875" y="308" font-size="18" font-weight="700" text-anchor="end" fill="#007666">84.6</text>
+<text x="970" y="308" font-size="18" font-weight="700" text-anchor="end" fill="#345ca1">88.5</text>
+<text x="30" y="346" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Cold CLI · Core BM25</text>
+<line x1="340" y1="340" x2="790" y2="340" stroke="#dce6eb" stroke-width="1"/>
+<line x1="653.3" y1="336" x2="657.3" y2="344" stroke="#64798c" stroke-width="2"/>
+<circle cx="653.3" cy="336" r="5" fill="#007666"/>
+<rect x="652.3" y="339" width="10" height="10" rx="0" fill="#345ca1"/>
+<text x="875" y="346" font-size="18" font-weight="700" text-anchor="end" fill="#007666">122.6</text>
+<text x="970" y="346" font-size="18" font-weight="700" text-anchor="end" fill="#345ca1">130.4</text>
+<text x="30" y="384" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Cold CLI · FastEmbed</text>
+<line x1="340" y1="378" x2="790" y2="378" stroke="#dce6eb" stroke-width="1"/>
+<line x1="781.5" y1="374" x2="784.3" y2="382" stroke="#64798c" stroke-width="2"/>
+<circle cx="781.5" cy="374" r="5" fill="#007666"/>
+<rect x="779.3" y="377" width="10" height="10" rx="0" fill="#345ca1"/>
+<text x="875" y="384" font-size="18" font-weight="700" text-anchor="end" fill="#007666">878.3</text>
+<text x="970" y="384" font-size="18" font-weight="700" text-anchor="end" fill="#345ca1">915.6</text>
+</svg>
