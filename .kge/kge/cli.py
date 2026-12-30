@@ -734,7 +734,7 @@ def yaml_main(default_root=None):
             parser.add_argument("--where", default="")
             parser.add_argument("--label", dest="labels", action="append", help="Label slug (repeatable or comma-separated)")
             parser.add_argument("--alias", dest="aliases", action="append", help="Alias phrase (repeatable)")
-            parser.add_argument("--kind", help="Core kind label (invariant, decision, dead_end, gotcha)")
+            parser.add_argument("--kind", help="Core kind label (invariant, decision, dead-end, gotcha)")
             parser.add_argument("--replace-labels", action="store_true")
             parser.add_argument("--score", type=float, default=0.85)
         elif command in ("kge_label", "label"):

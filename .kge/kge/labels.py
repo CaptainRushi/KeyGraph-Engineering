@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-CORE_KINDS = ("invariant", "decision", "dead_end", "gotcha", "file_log")
+CORE_KINDS = ("invariant", "decision", "dead-end", "gotcha", "file-log")
 DOMAIN_LABELS = (
     "security", "auth", "billing", "perf", "api", "migration", "ui", "pdf", "infra", "test", "config",
 )
@@ -91,14 +91,13 @@ def auto_label(*, where: str = "", ok: str = "", fail: str = "", text: str = "",
     seen: set[str] = set()
 
     def add(tag: str):
-        if tag not in seen and len(found) < MAX_LABELS:
-            seen.add(tag)
-            found.append(tag)
+        norm = normalize(tag, strict=False)
+        if norm and norm not in seen and len(found) < MAX_LABELS:
+            seen.add(norm)
+            found.append(norm)
 
     if kind:
-        norm_kind = normalize(kind, strict=False)
-        if norm_kind:
-            add(norm_kind)
+        add(kind)
 
     path = where.split(":", 1)[0] if where else ""
     if path:
@@ -119,7 +118,7 @@ def auto_label(*, where: str = "", ok: str = "", fail: str = "", text: str = "",
     if _DECISION_CUE.search(text or ok):
         add("decision")
     if (fail and _FAILURE_CUE.search(fail)) or _FAILURE_CUE.search(text):
-        add("dead_end")
+        add("dead-end")
 
     for tag, pattern in _TERM_RULES:
         if pattern.search(combined) or (path and pattern.search(path)):

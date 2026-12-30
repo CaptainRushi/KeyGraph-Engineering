@@ -19,8 +19,8 @@ DEFAULT_MODELS = {
 }
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1/embeddings"
-# Calibrated against the frozen 30-prompt + 6-negative eval suite (28/30 top-3, 0/6 FP).
-DEFAULT_MIN_COSINE = 0.60
+# Calibrated on clean prose+aliases embeddings against the 30-prompt + 10-negative suite (28/30 pos, 0/10 FP).
+DEFAULT_MIN_COSINE = 0.64
 
 _MODEL_CACHE: dict[tuple[str, str], object] = {}
 _CACHE_LOCK = threading.Lock()

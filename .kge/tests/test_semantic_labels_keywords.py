@@ -138,7 +138,7 @@ class LabelsAndKeywordsTests(unittest.TestCase):
         self.assertIn("billing", labels.auto_label(ok="Verify Dodo webhook HMAC $10"))
         self.assertIn("security", labels.auto_label(ok="Verify Dodo webhook HMAC $10"))
         self.assertIn("pdf", labels.auto_label(where="lib/export/pdf-layout.ts:79", fail="Avoid subset"))
-        self.assertIn("dead_end", labels.auto_label(fail="Avoid subsetting JetBrains Mono"))
+        self.assertIn("dead-end", labels.auto_label(fail="Avoid subsetting JetBrains Mono"))
         self.assertIn("perf", labels.auto_label(fail="HTTP 429 timeout and 500KB bloat"))
         self.assertIn("test", labels.auto_label(where="src/foo.test.ts:5", ok="Check fixture"))
         self.assertEqual(labels.clean_labels(["Security", "auth_flow", "security", "Billing"]), ["auth-flow", "billing", "security"])
@@ -642,6 +642,85 @@ class BugFixRegressionsTests(unittest.TestCase):
                 {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "kge://keywords"}},
             )
         self.assertEqual(resp["error"]["code"], -32603)
+
+    def test_v22_reported_bugs_regressions(self):
+        # P0: kge_compress_session with Failure: must never write invalid underscore labels like dead_end.
+        (self.root / "pay.ts").write_text("export const pay = 1;\n", encoding="utf-8")
+        first = self.client.kge_compress_session(
+            "sess-1",
+            "Decision: Verify raw HMAC in pay.ts:1\n"
+            "Failure: Avoid parsing JSON — breaks billing webhook HMAC verification in pay.ts:1\n",
+        )
+        self.assertGreaterEqual(first["keywords"], 1)
+        loaded = self.client.store.load()
+        for node in loaded["keywords"].values():
+            self.assertTrue(labels.is_valid_label_list(node.get("labels", [])))
+            self.assertNotIn("dead_end", node.get("labels", []))
+        self.assertTrue(any("dead-end" in node.get("labels", []) for node in loaded["keywords"].values()))
+        # Session 2 must read and update memory.yaml cleanly without rc=1 / ValueError.
+        second = self.client.kge_compress_session(
+            "sess-2",
+            "Decision: Keep timingSafeEqual in pay.ts:1\nFailure: Never skip signature check.\n",
+        )
+        self.assertGreaterEqual(second["keywords"], 1)
+
+        # MCP exposes kge_semantic_status and matches tools.YAML_TOOLS.
+        listed = mcp_server.dispatch(None, self.root, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        tool_names = {tool["name"] for tool in listed["result"]["tools"]}
+        self.assertTrue(set(tools.YAML_TOOLS) <= tool_names)
+        status_resp = mcp_server.dispatch(
+            None, self.root,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "kge_semantic_status", "arguments": {}}},
+        )
+        self.assertFalse(status_resp["result"].get("isError"))
+        self.assertIn("semantic_backend", status_resp["result"]["structuredContent"])
+
+        # BM25 lexical fallback recovers rare single-word key/alias hits (even with Tier 0 exclude)
+        # and multi-word trigram slug matches, while ignoring generic path tokens and meta-labels.
+        mem = {
+            "keywords": {
+                "lib-auth-clerk-ts": {"where": "lib/auth/clerk.ts:1", "ok": "Preview fallback.", "fail": "", "labels": ["dead-end", "decision"]},
+                "rls-0026": {"where": "db/0026.sql:1", "ok": "Row security.", "fail": "", "labels": ["security", "dead-end"]},
+                "admin-gate": {"where": "lib/admin.ts:1", "ok": "Guard admin routes.", "fail": "", "labels": ["security"]},
+                "vendor-marketingskills-playbooks": {"where": "skills/README.md:1", "ok": "Vendored docs.", "fail": "", "labels": ["decision"]},
+                "services-bridge-main-py": {"where": "services/bridge/main.py:1", "ok": "Local FastAPI.", "fail": "", "labels": ["api"]},
+            },
+            "aliases": {"python playwright bridge": "services-bridge-main-py"},
+            "sessions": {},
+        }
+        lexical_multi = yaml.safe_load(recall.recall(mem, "Check admin-gate and Clerk/RLS setup", self.root, 600))["keywords"]
+        self.assertTrue({"admin-gate", "lib-auth-clerk-ts", "rls-0026"} <= set(lexical_multi))
+        lexical_skills = yaml.safe_load(recall.recall(mem, "marketingskills vendored playbooks", self.root, 240))["keywords"]
+        self.assertIn("vendor-marketingskills-playbooks", lexical_skills)
+        # Generic path token "main" and meta-label "dead-end" must not trigger noisy matches.
+        self.assertEqual(recall.recall(mem, "git rebase onto main syntax", self.root, 240), "{}")
+        self.assertEqual(recall.recall(mem, "what is a dead-end decision here", self.root, 240), "{}")
+        # Hybrid mode disables noisy single-word alias admission so "Python list comprehension" stays {}.
+        hybrid_python = recall.recall(mem, "Python list comprehension example", self.root, 240, semantic_hits=[])
+        self.assertEqual(hybrid_python, "{}")
+
+        # semantic_index.build_text strips slug/label/anchor/boilerplate noise for prose entries
+        # and falls back to key/where for pointer-only entries.
+        prose_text = semantic_index.build_text(
+            "supabase-migrations-0026-protect-generated-scan-data-sql",
+            {
+                "where": "supabase/migrations/0026_protect_generated_scan_data.sql:8",
+                "ok": "Enable Postgres RLS on generated_scans.",
+                "fail": "Anon reads expose other tenants.",
+                "labels": ["dead-end", "migration", "security"],
+            },
+            aliases=["scan row security"],
+        )
+        self.assertNotIn("Labels:", prose_text)
+        self.assertNotIn("Anchor:", prose_text)
+        self.assertNotIn("Decision:", prose_text)
+        self.assertNotIn("supabase-migrations-0026", prose_text)
+        self.assertIn("Enable Postgres RLS", prose_text)
+        self.assertIn("scan row security", prose_text)
+        pointer_text = semantic_index.build_text("pdf-font", {"where": "lib/export/pdf-layout.ts:79"})
+        self.assertIn("pdf font", pointer_text)
+        self.assertIn("lib/export/pdf-layout.ts:79", pointer_text)
 
 
 if __name__ == "__main__":

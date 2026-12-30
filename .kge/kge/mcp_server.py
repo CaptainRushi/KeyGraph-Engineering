@@ -16,7 +16,7 @@ from . import __version__, db, graph, packer, project, verifier
 
 YAML_TOOLS = (
     "kge_recall", "kge_get", "kge_save", "kge_label", "kge_labels",
-    "kge_reindex", "kge_compress_session", "kge_link", "kge_alias",
+    "kge_reindex", "kge_semantic_status", "kge_compress_session", "kge_link", "kge_alias",
 )
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TEXT = {"type": "string"}
@@ -70,6 +70,7 @@ TOOLS = {
     "kge_reindex": ("Incrementally build or refresh semantic embeddings in SQLite.",
                     {"backend": {"enum": ["auto", "fastembed", "ollama", "openai", "none"]},
                      "model": TEXT, "allow_download": {"type": "boolean"}}, ()),
+    "kge_semantic_status": ("Report semantic embedding backend, model, readiness state, and index counts.", {}, ()),
     "kge_compress_session": ("Distill a coding transcript, Git patch, Markdown decision log, or labeled facts.",
                              {"session_id": TEXT, "source_path_or_text": TEXT,
                               "keyword": TEXT, "labels": STR_LIST},
