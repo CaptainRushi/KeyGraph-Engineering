@@ -4,6 +4,8 @@ Keyword Engineering (KGE) gives coding agents local repository memory. Save a de
 
 For example, an agent investigating “penny drift” can recover why invoice totals use `Decimal`, see that rounding a float already failed, and open the exact line before editing.
 
+[Install KGE](#install-on-your-device) · [TractionDiff benchmark](#tractiondiff-benchmark) · [Run the repository checks](#measured-results)
+
 ## How it works
 
 ```mermaid
@@ -20,6 +22,18 @@ flowchart TD
 
 A **keyword** is the stable name of a memory entry. An **alias** maps a phrase people use to that entry. An **anchor** points to a file and line so the agent can check the original context. A uniquely relocated anchor is reported as shifted. A changed or missing anchor is reported as stale when KGE cannot verify a move. Read that file before relying on the historical note.
 
+## TractionDiff benchmark
+
+How much context does an agent need to recover a past decision? In a [KGE v2.2.0 case study](docs/benchmarks/tractiondiff.md) on 19 curated TractionDiff notes, short keywords with FastEmbed retrieved the expected fact for **35 of 43 prompts (81.4%)**. With a 600-token budget, recall averaged **203.5 estimated tokens per turn**. Including three full documents matched 42 of 43 prompts at 39,194 estimated tokens per turn.
+
+![TractionDiff retrieval results. At a 600-token budget, FastEmbed found 35 of 43 expected facts with 6 false hits on 15 unrelated technical prompts. Core BM25 found 29 with 2 false hits.](docs/benchmarks/recall.svg)
+
+- **For smaller prompts**, try a 240-token budget. Short keywords with FastEmbed still matched 34 of 43 prompts and averaged 145.1 estimated tokens.
+- **For fewer irrelevant notes**, try Core BM25 first. At a 600-token budget it returned irrelevant context on 2 of 15 related technical questions, compared with 6 of 15 for FastEmbed. Both preserved all eight failure warnings.
+- **For interactive use**, keep `kge-mcp` running. Median FastEmbed retrieval took 10.1 ms with a warm server and 878.3 ms when starting the CLI for each request.
+
+These are reported retrieval results from one repository. The study did not measure whether agents completed more coding tasks or spent less overall. See the [full results, settings and limitations](docs/benchmarks/tractiondiff.md) or run the [local checks](#measured-results) below.
+
 ## Install on your device
 
 Install the package once and connect it to each Git project where you want memory. Use Git and Python 3.10+ with SQLite FTS5 and its trigram tokenizer. The Python package installs PyYAML automatically. You can use any coding agent that supports local stdio MCP or can run terminal commands.
@@ -27,9 +41,9 @@ Install the package once and connect it to each Git project where you want memor
 With [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/), choose one command to install a KGE wheel in its own environment. Run the command from the directory containing the wheel.
 
 ```sh
-pipx install ./keyword_engineering-2.1.3-py3-none-any.whl
+pipx install ./keyword_engineering-2.2.0-py3-none-any.whl
 # Or use uv
-uv tool install ./keyword_engineering-2.1.3-py3-none-any.whl
+uv tool install ./keyword_engineering-2.2.0-py3-none-any.whl
 ```
 
 From a source checkout, use `pipx install .`, `uv tool install .`, or `python -m pip install .` in an activated virtual environment. Use the corresponding tool's uninstall command with the package name `keyword-engineering` to remove the installed commands. Project memory stays in each repository's `.kge/` directory.
@@ -201,6 +215,8 @@ Use `--kind callees` for functions the symbol calls and `--kind impact` to trace
 Exports up to 8 MiB are accepted. Each branch and export path owns a snapshot. Re-importing refreshes its anchors and removes obsolete facts. Use the same `--source-id NAME` for successive exports of one source. When import omits edges, `skipped_edge_reasons` lists the counts. Self-loops are omitted, and duplicate edge records are merged. Importing a source graph does not create session notes. A prompt that only matches Graphify hints can return an empty `kge_recall` result while `graphify-query` and the prompt hook still return source information. [Source graph implementation](.kge/kge/source_graph.py)
 
 ## Measured results
+
+The checks below use KGE's own Git history and generated fixtures. They run independently of the [TractionDiff benchmark](docs/benchmarks/tractiondiff.md). The Git-history audit reads up to 20 commits from the current `HEAD`, so its inputs change as the repository evolves.
 
 The Git-history audit ran against 13 commits through `715abfbc`. For all 10 prompts drawn from commit subjects and changed files, at least one expected file appeared in the top three results. Warm recall took 3.55 ms at the median and 6.25 ms at p95 across 100 calls.
 

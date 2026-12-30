@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 466" width="1000" height="466" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif">
+<title id="title">What happens with a stricter cutoff?</title>
+<desc id="desc">At 0.64, unseen recall was 66.7% and the false positive rate was 40%. At 0.68, they fell to 43.3% and 0%.</desc>
+<rect x="0" y="0" width="1000" height="466" rx="14" fill="#f7fafc"/>
+<text x="30" y="42" font-size="26" font-weight="700" text-anchor="start" fill="#142d43">What happens with a stricter cutoff?</text>
+<text x="970" y="40" font-size="15" font-weight="700" text-anchor="end" fill="#435e71">TRACTIONDIFF   /   KGE 2.2.0</text>
+<text x="30" y="76" font-size="18" font-weight="400" text-anchor="start" fill="#435e71">The separate threshold sweep used 30 unseen prompts and 15 hard negatives.</text>
+<line x1="32" y1="112" x2="65" y2="112" stroke="#007666" stroke-width="4"/>
+<text x="77" y="118" font-size="18" font-weight="700" text-anchor="start" fill="#007666">Unseen recall</text>
+<line x1="246" y1="112" x2="279" y2="112" stroke="#ad431c" stroke-width="4"/>
+<text x="291" y="118" font-size="18" font-weight="700" text-anchor="start" fill="#ad431c">False positive rate</text>
+<line x1="95" y1="376.0" x2="957" y2="376.0" stroke="#dce6eb" stroke-width="1"/>
+<text x="79" y="382.0" font-size="16" font-weight="400" text-anchor="end" fill="#435e71">0%</text>
+<line x1="95" y1="334.0" x2="957" y2="334.0" stroke="#dce6eb" stroke-width="1"/>
+<text x="79" y="340.0" font-size="16" font-weight="400" text-anchor="end" fill="#435e71">20%</text>
+<line x1="95" y1="292.0" x2="957" y2="292.0" stroke="#dce6eb" stroke-width="1"/>
+<text x="79" y="298.0" font-size="16" font-weight="400" text-anchor="end" fill="#435e71">40%</text>
+<line x1="95" y1="250.0" x2="957" y2="250.0" stroke="#dce6eb" stroke-width="1"/>
+<text x="79" y="256.0" font-size="16" font-weight="400" text-anchor="end" fill="#435e71">60%</text>
+<line x1="95" y1="208.0" x2="957" y2="208.0" stroke="#dce6eb" stroke-width="1"/>
+<text x="79" y="214.0" font-size="16" font-weight="400" text-anchor="end" fill="#435e71">80%</text>
+<line x1="95" y1="166.0" x2="957" y2="166.0" stroke="#dce6eb" stroke-width="1"/>
+<text x="79" y="172.0" font-size="16" font-weight="400" text-anchor="end" fill="#435e71">100%</text>
+<line x1="631.0" y1="155" x2="631.0" y2="381" stroke="#64798c" stroke-dasharray="4 5"/>
+<text x="631.0" y="145" font-size="16" font-weight="700" text-anchor="middle" fill="#142d43">Default</text>
+<line x1="781.0" y1="155" x2="781.0" y2="381" stroke="#64798c" stroke-dasharray="4 5"/>
+<text x="781.0" y="145" font-size="16" font-weight="700" text-anchor="middle" fill="#142d43">Stricter</text>
+<text x="106.0" y="409" font-size="17" font-weight="700" text-anchor="middle" fill="#142d43">0.50</text>
+<text x="406.0" y="409" font-size="17" font-weight="700" text-anchor="middle" fill="#142d43">0.58</text>
+<text x="481.0" y="409" font-size="17" font-weight="700" text-anchor="middle" fill="#142d43">0.60</text>
+<text x="556.0" y="409" font-size="17" font-weight="700" text-anchor="middle" fill="#142d43">0.62</text>
+<text x="631.0" y="409" font-size="17" font-weight="700" text-anchor="middle" fill="#142d43">0.64</text>
+<text x="706.0" y="409" font-size="17" font-weight="700" text-anchor="middle" fill="#142d43">0.66</text>
+<text x="781.0" y="409" font-size="17" font-weight="700" text-anchor="middle" fill="#142d43">0.68</text>
+<text x="931.0" y="409" font-size="17" font-weight="700" text-anchor="middle" fill="#142d43">0.72</text>
+<text x="516" y="446" font-size="18" font-weight="700" text-anchor="middle" fill="#435e71">Minimum cosine similarity</text>
+<polyline points="106.0,208.0 406.0,208.0 481.0,214.93 556.0,214.93 631.0,235.93 706.0,256.93 781.0,285.07 931.0,292.0" fill="none" stroke="#007666" stroke-width="3"/>
+<circle cx="106.0" cy="208.0" r="5" fill="#007666"/>
+<circle cx="406.0" cy="208.0" r="5" fill="#007666"/>
+<circle cx="481.0" cy="214.93" r="5" fill="#007666"/>
+<circle cx="556.0" cy="214.93" r="5" fill="#007666"/>
+<circle cx="631.0" cy="235.93" r="5" fill="#007666"/>
+<text x="631.0" y="221.93" font-size="17" font-weight="700" text-anchor="middle" fill="#007666">66.7%</text>
+<circle cx="706.0" cy="256.93" r="5" fill="#007666"/>
+<circle cx="781.0" cy="285.07" r="5" fill="#007666"/>
+<text x="781.0" y="271.07" font-size="17" font-weight="700" text-anchor="middle" fill="#007666">43.3%</text>
+<circle cx="931.0" cy="292.0" r="5" fill="#007666"/>
+<polyline points="106.0,193.93 406.0,250.0 481.0,250.0 556.0,264.07 631.0,292.0 706.0,334.0 781.0,376.0 931.0,376.0" fill="none" stroke="#ad431c" stroke-width="3"/>
+<rect x="101.0" y="188.93" width="10" height="10" rx="0" fill="#ad431c"/>
+<rect x="401.0" y="245.0" width="10" height="10" rx="0" fill="#ad431c"/>
+<rect x="476.0" y="245.0" width="10" height="10" rx="0" fill="#ad431c"/>
+<rect x="551.0" y="259.07" width="10" height="10" rx="0" fill="#ad431c"/>
+<rect x="626.0" y="287.0" width="10" height="10" rx="0" fill="#ad431c"/>
+<text x="631.0" y="316.0" font-size="17" font-weight="700" text-anchor="middle" fill="#ad431c">40%</text>
+<rect x="701.0" y="329.0" width="10" height="10" rx="0" fill="#ad431c"/>
+<rect x="776.0" y="371.0" width="10" height="10" rx="0" fill="#ad431c"/>
+<text x="781.0" y="362.0" font-size="17" font-weight="700" text-anchor="middle" fill="#ad431c">0%</text>
+<rect x="926.0" y="371.0" width="10" height="10" rx="0" fill="#ad431c"/>
+</svg>

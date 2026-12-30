@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 394" width="1000" height="394" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif">
+<title id="title">How often did the expected fact appear?</title>
+<desc id="desc">KGE with short keywords and FastEmbed retrieved 35 of 43 facts at a 600-token budget, with 203.5 estimated tokens per turn. Full documents matched 42 of 43 with 39,194 tokens.</desc>
+<rect x="0" y="0" width="1000" height="394" rx="14" fill="#f7fafc"/>
+<text x="30" y="42" font-size="26" font-weight="700" text-anchor="start" fill="#142d43">How often did the expected fact appear?</text>
+<text x="970" y="40" font-size="15" font-weight="700" text-anchor="end" fill="#435e71">TRACTIONDIFF   /   KGE 2.2.0</text>
+<text x="30" y="74" font-size="18" font-weight="400" text-anchor="start" fill="#435e71">43 prompts with a relevant fact  /  15 related technical questions with no relevant fact</text>
+<text x="30" y="119" font-size="16" font-weight="700" text-anchor="start" fill="#435e71">Method</text>
+<text x="320" y="119" font-size="16" font-weight="700" text-anchor="end" fill="#435e71">Budget</text>
+<text x="355" y="119" font-size="16" font-weight="700" text-anchor="start" fill="#435e71">Positive recall</text>
+<text x="805" y="119" font-size="16" font-weight="700" text-anchor="end" fill="#435e71">Mean tokens</text>
+<text x="969" y="119" font-size="16" font-weight="700" text-anchor="end" fill="#435e71">False hits</text>
+<line x1="30" y1="131" x2="970" y2="131" stroke="#dce6eb" stroke-width="1"/>
+<text x="30" y="164" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Full documents</text>
+<text x="320" y="164" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">—</text>
+<rect x="355" y="152" width="216" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="355" y="152" width="211.0" height="14" rx="4" fill="#64798c"/>
+<text x="661" y="164" font-size="19" font-weight="700" text-anchor="end" fill="#64798c">42/43</text>
+<text x="805" y="164" font-size="19" font-weight="700" text-anchor="end" fill="#142d43">39,194</text>
+<text x="969" y="164" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">15/15</text>
+<rect x="16" y="181" width="968" height="42" rx="6" fill="#def3ed"/>
+<text x="30" y="208" font-size="18" font-weight="700" text-anchor="start" fill="#142d43">Short keys + FastEmbed</text>
+<text x="320" y="208" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">600</text>
+<rect x="355" y="196" width="216" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="355" y="196" width="175.8" height="14" rx="4" fill="#007666"/>
+<text x="661" y="208" font-size="19" font-weight="700" text-anchor="end" fill="#007666">35/43</text>
+<text x="805" y="208" font-size="19" font-weight="700" text-anchor="end" fill="#142d43">203.5</text>
+<text x="969" y="208" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">6/15</text>
+<text x="30" y="252" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Short keys + FastEmbed</text>
+<text x="320" y="252" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">240</text>
+<rect x="355" y="240" width="216" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="355" y="240" width="170.8" height="14" rx="4" fill="#007666"/>
+<text x="661" y="252" font-size="19" font-weight="700" text-anchor="end" fill="#007666">34/43</text>
+<text x="805" y="252" font-size="19" font-weight="700" text-anchor="end" fill="#142d43">145.1</text>
+<text x="969" y="252" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">6/15</text>
+<text x="30" y="296" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Core BM25</text>
+<text x="320" y="296" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">600</text>
+<rect x="355" y="284" width="216" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="355" y="284" width="145.7" height="14" rx="4" fill="#345ca1"/>
+<text x="661" y="296" font-size="19" font-weight="700" text-anchor="end" fill="#345ca1">29/43</text>
+<text x="805" y="296" font-size="19" font-weight="700" text-anchor="end" fill="#142d43">346.8</text>
+<text x="969" y="296" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">2/15</text>
+<text x="30" y="340" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Naive ripgrep</text>
+<text x="320" y="340" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">—</text>
+<rect x="355" y="328" width="216" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="355" y="328" width="20.1" height="14" rx="4" fill="#64798c"/>
+<text x="661" y="340" font-size="19" font-weight="700" text-anchor="end" fill="#64798c">4/43</text>
+<text x="805" y="340" font-size="19" font-weight="700" text-anchor="end" fill="#142d43">935.3</text>
+<text x="969" y="340" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">15/15</text>
+<line x1="30" y1="357" x2="970" y2="357" stroke="#dce6eb" stroke-width="1"/>
+<text x="30" y="381" font-size="16" font-weight="400" text-anchor="start" fill="#435e71">Budget is the cap on recall. Mean tokens are KGE estimates per turn. Lower false-hit counts are better.</text>
+</svg>
