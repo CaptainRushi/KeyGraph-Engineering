@@ -54,6 +54,22 @@ From a source checkout, use `pipx install .`, `uv tool install .`, or `python -m
 
 If a Linux non-login shell cannot find KGE after a `uv tool install`, run `export PATH="$(uv tool dir --bin):$PATH"` in that shell or use `"$(uv tool dir --bin)/kge"` directly. The tool environment already includes PyYAML. Source entry points use the Python environment from which you launch them.
 
+### Install with Docker
+
+Pull the public KGE image from GitHub Container Registry. Anyone can pull it without signing in.
+
+```sh
+docker pull ghcr.io/captainrushi/keygraph-engineering:2.2.0
+```
+
+From the root of a Git project, run `kge doctor` using the container. The bind mount keeps KGE memory in your project directory.
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" \
+  --mount "type=bind,source=$PWD,target=/work" \
+  ghcr.io/captainrushi/keygraph-engineering:2.2.0 doctor
+```
+
 ### Connect your coding agent
 
 Open a terminal in the Git project the agent will work on. Run `kge doctor` to check Git, Python, SQLite and PyYAML. Then run the setup command for your client. Setup adds local KGE data paths to Git's local exclude file and prints a configuration snippet. Merge the snippet into the existing settings, then restart or reload the client. Absolute paths in the snippet tie that server to the selected project and Python installation. Run setup again if either moves.
@@ -262,13 +278,7 @@ Run the full suite with `python3 -m unittest discover -s .kge/tests -v`.
 
 Each Python release on [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases) can distribute a wheel and source archive. Use the wheel to install the CLI and MCP server on your machine.
 
-The [GitHub container package](https://github.com/CaptainRushi/KeyGraph-Engineering/pkgs/container/keygraph-engineering) provides the core CLI with Python, Git, and PyYAML preinstalled. Run this from the root of a Git project. The image uses a bind mount so memory persists in the project. If the package is private, authenticate to `ghcr.io` with an account that has package access.
-
-```sh
-docker run --rm --user "$(id -u):$(id -g)" \
-  --mount "type=bind,source=$PWD,target=/work" \
-  ghcr.io/captainrushi/keygraph-engineering:2.2.0 doctor
-```
+The public [GitHub container package](https://github.com/CaptainRushi/KeyGraph-Engineering/pkgs/container/keygraph-engineering) provides the core CLI with Python, Git, and PyYAML preinstalled. See [Install with Docker](#install-with-docker) for the commands.
 
 ### Build the Python package
 
