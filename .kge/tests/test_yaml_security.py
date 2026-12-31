@@ -181,9 +181,9 @@ print(json.dumps({{"pin_err": pin["result"].get("isError", False),
         self.assertIn("Explicit SQLite decision", response)
         context = run_hook("hook-pre-prompt", prompt, "--token-cap", "35")
         self.assertLessEqual(packer.est_tokens(context["hookSpecificOutput"]["additionalContext"]), 35)
-        recall = self.client.kge_recall("preserve integer cents #rounding-policy")
-        self.assertIn("Explicit SQLite decision", recall)
-        self.assertIn("Preserve integer cents", recall)
+        recalled = self.client.kge_recall("preserve integer cents #rounding-policy")
+        self.assertIn("Explicit SQLite decision", recalled)
+        self.assertIn("Preserve integer cents", recalled)
 
         outside = self.root / "other.md"
         outside.write_text("Outside allowed files\n")

@@ -107,6 +107,8 @@ def worktree_fingerprint(root, *, ignore=(), timeout=WORKTREE_TIMEOUT):
         for name in sorted(set(listing.split(b"\0"))):
             if not name:
                 continue
+            if name == b".kge/backups" or name.startswith((b".kge/backups/", b".kge/.restore-staging-")):
+                continue
             if name.startswith(b".kge/") and name.count(b"/") == 1 and (
                 os.fsdecode(name[5:]) in db.KGE_INTERNAL
                 or name[5:].startswith((b"memory.sqlite", b".memory.yaml.", b".archive.yaml."))
@@ -150,6 +152,50 @@ def worktree_fingerprint(root, *, ignore=(), timeout=WORKTREE_TIMEOUT):
         return digest.hexdigest()
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
+
+
+STALE_CHECK_WARNING = "worktree changed since last passing check; inspect dependencies and rerun checks"
+
+
+def stale_check_info(cx, root, *, task=None, scope=None, snapshot=None, timeout=0.5, passed_only=True):
+    """Return dependency-staleness info when recorded check receipts are stale against live worktree."""
+    empty = {"check_stale": False, "warning": "", "receipt_id": "", "label": ""}
+    if cx is None:
+        return empty
+    try:
+        if not cx.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='check_receipts'"
+        ).fetchone():
+            return empty
+        resolved_scope = db.work_scope(root) if scope is None else scope
+        params = [resolved_scope]
+        clauses = ["scope=?", "snapshot<>''"]
+        if task is not None:
+            clauses.append("task=?")
+            params.append(task)
+        if passed_only:
+            clauses.append("result='passed'")
+        rows = cx.execute(
+            f"SELECT invocation, label, result, snapshot FROM check_receipts "
+            f"WHERE {' AND '.join(clauses)} ORDER BY finished DESC, invocation LIMIT 6",
+            tuple(params),
+        ).fetchall()
+        if not rows:
+            return empty
+        live = snapshot if snapshot is not None else worktree_fingerprint(root, timeout=timeout)
+        if not live:
+            return empty
+        for row in rows:
+            if row["snapshot"] and row["snapshot"] != live:
+                return {
+                    "check_stale": True,
+                    "warning": STALE_CHECK_WARNING,
+                    "receipt_id": row["invocation"][:12],
+                    "label": row["label"],
+                }
+    except Exception:
+        return empty
+    return empty
 
 
 def _read_git_token(text, start):
@@ -332,6 +378,52 @@ def verify(directives, answer, evidence):
     return errors
 
 
+def _node_snapshot(row):
+    if row is None:
+        return None
+    ok_note, fail_note = db.notes(row)
+    return {
+        "slug": row["slug"],
+        "parent": row["parent"],
+        "tier": row["tier"],
+        "score": round(float(row["score"]), 4),
+        "where_ref": row["where_ref"],
+        "git_hash": row["git_hash"],
+        "ok_note": ok_note,
+        "fail_note": fail_note,
+        "out_tokens": row["out_tokens"],
+        "kind": row["kind"],
+        "scope": row["scope"],
+        "err_sig": row["err_sig"],
+        "failures": row["failures"],
+    }
+
+
+def _record_node_revision(cx, keyword, change_type, *, scope="*", previous=None, new=None,
+                          reason="", session_id=None):
+    recorder = getattr(db, "record_memory_revision", None)
+    if recorder is None:
+        return
+    sid = session_id or None
+    if sid:
+        ensurer = getattr(db, "ensure_session_row", None)
+        if ensurer is not None:
+            ensurer(cx, sid, scope=scope or "*")
+    try:
+        recorder(
+            cx, "sqlite", keyword, change_type,
+            scope=scope or "*", previous=previous, new=new,
+            reason=reason, session_id=sid,
+        )
+    except Exception:
+        # Revision logging must not break legacy unmigrated test databases.
+        if not cx.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_revisions'"
+        ).fetchone():
+            return
+        raise
+
+
 def decay(cx, touched, scope=""):
     turn = db.get_meta(cx, "turn", 0) + 1
     db.set_meta(cx, "turn", turn)
@@ -347,6 +439,16 @@ def decay(cx, touched, scope=""):
                 CASE WHEN injected_count>=8 AND helped_count*8<injected_count THEN 0.88 ELSE 1 END
         END WHERE last_hit_turn<? AND scope IN ('*',?) AND slug NOT IN (SELECT slug FROM graphify_nodes)
     """, (db.INVARIANT_FLOOR, rates[0], math.exp(-FILE_LOG_DECAY), *rates, turn, scope))
+    # Preserve deleted node state in memory_revisions before removing low-score rows.
+    evicted = cx.execute(
+        "SELECT * FROM nodes WHERE score < 0.4 AND kind<>'invariant' AND scope IN ('*',?)",
+        (scope,),
+    ).fetchall()
+    for row in evicted:
+        _record_node_revision(
+            cx, row["slug"], "delete", scope=row["scope"],
+            previous=_node_snapshot(row), new=None, reason="decay_eviction",
+        )
     # Active low-score bridge nodes can be refreshed by a new explicit pin.
     cx.execute("DELETE FROM nodes WHERE score < 0.4 AND kind<>'invariant' AND scope IN ('*',?)", (scope,))
     db.rebalance(cx)
@@ -388,10 +490,23 @@ def checkpoint(cx, root, session_id, state, errors):
         note = "Edited " + path
         if status:
             note += " (" + ", ".join(status) + ")"
+        prev_snapshot = _node_snapshot(existing) if generated else None
         db.upsert_node(cx, slug, where_ref=path, git_hash=digest, ok_note=note,
                        parent=existing["parent"] if generated else None,
                        out_tokens=existing["out_tokens"] if generated else (),
                        fail_note="; ".join(errors), score=0.70, kind="file_log", scope=scope or "*")
+        after_row = cx.execute("SELECT * FROM nodes WHERE slug=?", (slug,)).fetchone()
+        new_snapshot = _node_snapshot(after_row)
+        if not generated or (
+            prev_snapshot and new_snapshot
+            and (prev_snapshot["git_hash"], prev_snapshot["ok_note"], prev_snapshot["fail_note"])
+            != (new_snapshot["git_hash"], new_snapshot["ok_note"], new_snapshot["fail_note"])
+        ):
+            _record_node_revision(
+                cx, slug, "update" if generated else "create", scope=scope or "*",
+                previous=prev_snapshot, new=new_snapshot, reason="checkpoint_file_log",
+                session_id=session_id,
+            )
         touched.append(slug)
         notes.append(slug)
     for slug in keys:
@@ -551,10 +666,17 @@ def remember_failure(cx, root, state, log, kind, exit_code=None):
     scope = state.get("scope", "")
     material = "\0".join((scope, kind, signature, *sorted(state["edits"])))
     slug = "dead-end:" + hashlib.blake2s(material.encode(), digest_size=10).hexdigest()
-    original = cx.execute("SELECT failures FROM nodes WHERE slug=?", (slug,)).fetchone()
-    count = (original[0] if original else 0) + 1
+    original = cx.execute("SELECT * FROM nodes WHERE slug=?", (slug,)).fetchone()
+    prev_snapshot = _node_snapshot(original)
+    count = (original["failures"] if original else 0) + 1
     db.upsert_node(cx, slug, kind="dead_end", err_sig=signature, score=0.85, scope=scope or "*",
                    fail_note=f"{kind} failed ({count}×). {summary}. Change approach before retrying.")
     cx.execute("UPDATE nodes SET failures=? WHERE slug=?", (count, slug))
+    after_row = cx.execute("SELECT * FROM nodes WHERE slug=?", (slug,)).fetchone()
+    _record_node_revision(
+        cx, slug, "update" if original else "create", scope=scope or "*",
+        previous=prev_snapshot, new=_node_snapshot(after_row),
+        reason=f"failure:{kind}",
+    )
     db.rebalance(cx)
     return slug, count > 1

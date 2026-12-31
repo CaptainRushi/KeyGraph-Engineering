@@ -9,12 +9,21 @@ from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 import stat
+import sys
+import time
 
 from . import db, distiller, recall, yaml_store
 
 YAML_TOOLS = ("kge_recall", "kge_get", "kge_compress_session", "kge_link", "kge_alias")
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 TRANSCRIPT_PROBE_BYTES = 64 * 1024
+_EXPLICIT_TAG = re.compile(
+    r"(?:^|(?<=[\s(\[{,]))#([A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9][A-Za-z0-9_-]*)*)(?=$|[\s.,;:!?)\]}])"
+)
+_KEYWORD_LABEL = re.compile(
+    r"^(?:keyword|slug|key)\s*:\s*#?([A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9][A-Za-z0-9_-]*)*)\s*$",
+    re.I,
+)
 
 
 def _open_regular_fd(path, *, max_bytes=MAX_SOURCE_BYTES):
@@ -132,7 +141,7 @@ class Tools:
                 if not resolved.is_relative_to(self.root):
                     raise ValueError("Source path must stay inside the repository")
                 rel = PurePosixPath(resolved.relative_to(self.root).as_posix())
-                if recall.is_secret_path(rel):
+                if _is_sensitive_source(rel):
                     raise ValueError("Refusing to read secret or internal KGE file")
                 return _read_regular_file(resolved)
         return source
@@ -154,8 +163,10 @@ class Tools:
         database = self.root / ".kge" / "memory.sqlite"
         if not database.is_file() or database.is_symlink():
             return {}
-        scope = db.branch(self.root)
         with closing(db.connect(self.root)) as cx:
+            if cx.execute("SELECT 1 FROM nodes LIMIT 1").fetchone() is None:
+                return {}
+            scope = db.branch(self.root)
             compiled = compiler.compile_prompt(cx, prompt, scope, record_hits=False)
             keywords = [key for key in compiled.keywords if not key.startswith("hint:")][:recall.MAX_RESULTS]
             return {
@@ -191,6 +202,114 @@ class Tools:
                 sessions[sid] = session["delta"]
         return {"keyword": key, **node, "sessions": sessions}
 
+    def _record_revisions(self, revisions, *, session_id=None, default_reason="", storage_warning=None):
+        """Record YAML mutations/evictions in SQLite memory_revisions outside memory.lock."""
+        if not revisions and not storage_warning:
+            return []
+        evicted = [rev for rev in revisions if rev.get("reason") == "cold_limit_eviction"]
+        if evicted:
+            sample = ", ".join(rev["keyword"] for rev in evicted[:5])
+            sys.stderr.write(
+                f"KGE warning: archive.yaml exceeded COLD_LIMIT ({yaml_store.COLD_LIMIT}); "
+                f"evicted {len(evicted)} oldest entries ({sample}); preserved in SQLite memory_revisions\n"
+            )
+        if storage_warning:
+            sys.stderr.write(f"KGE warning: {storage_warning}; preserved history in SQLite\n")
+
+        durable_write = getattr(db, "durable_write", None)
+        record_rev = getattr(db, "record_memory_revision", None)
+        ensure_session = getattr(db, "ensure_session_row", None)
+        if durable_write is None or record_rev is None:
+            return []
+
+        capture = None
+        try:
+            from . import capture as _capture
+            capture = _capture
+        except ImportError:
+            pass
+
+        recorded = []
+        now = time.time()
+        try:
+            with closing(db.connect(self.root)) as cx:
+                with durable_write(cx):
+                    if session_id and ensure_session is not None:
+                        ensure_session(cx, session_id, started_at=now)
+                    event_id = None
+                    if storage_warning and capture is not None:
+                        target_sid = session_id or f"kge-yaml-{int(now)}"
+                        if ensure_session is not None:
+                            ensure_session(cx, target_sid, started_at=now)
+                        summary, _ = capture.scrub_text(
+                            f"YAML storage limit prevented compact view update: {storage_warning} "
+                            f"({len(revisions)} revisions preserved in SQLite)"
+                        )
+                        evt = capture.record_event(
+                            cx, self.root, target_sid, "capture_error",
+                            summary=summary,
+                            payload={
+                                "reason": "yaml_storage_limit",
+                                "revision_count": len(revisions),
+                                "evicted_count": len(evicted),
+                            },
+                            timestamp=now, durable=False,
+                        )
+                        event_id = evt.get("event_id")
+                    for rev in revisions:
+                        change_type = rev.get("change_type", "update")
+                        if change_type not in ("create", "update", "delete", "archive", "revive", "import"):
+                            change_type = "update"
+                        prev = rev.get("previous")
+                        curr = rev.get("new")
+                        if capture is not None:
+                            if prev is not None:
+                                prev, _ = capture.scrub_value(prev)
+                            if curr is not None:
+                                curr, _ = capture.scrub_value(curr)
+                        reason = rev.get("reason") or default_reason
+                        if (
+                            not rev.get("reason")
+                            and change_type == "update"
+                            and isinstance(prev, dict)
+                            and isinstance(curr, dict)
+                            and prev.get("ok")
+                            and curr.get("ok")
+                            and prev.get("ok") != curr.get("ok")
+                        ):
+                            reason = "superseded_decision"
+                        if storage_warning:
+                            reason = f"yaml_limit_overflow:{reason}" if reason else "yaml_limit_overflow"
+                        if capture is not None and reason:
+                            reason, _ = capture.scrub_text(reason, limit=200)
+                        rev_id = record_rev(
+                            cx, "yaml", rev["keyword"], change_type,
+                            scope="*",
+                            previous=prev,
+                            new=curr,
+                            reason=reason,
+                            session_id=session_id,
+                            event_id=event_id,
+                            timestamp=now,
+                        )
+                        recorded.append(rev_id)
+        except (sqlite3.Error, OSError) as error:
+            sys.stderr.write(f"KGE warning: failed to record SQLite memory revisions: {error}\n")
+        return recorded
+
+    def _maybe_backup(self):
+        try:
+            from . import backup
+        except ImportError:
+            return
+        fn = getattr(backup, "maybe_daily_backup", None)
+        if fn is None:
+            return
+        try:
+            fn(self.root)
+        except Exception as error:
+            sys.stderr.write(f"KGE warning: daily backup failed: {error}\n")
+
     def kge_compress_session(self, session_id, source_path_or_text, *, final_message="", last_turn=False,
                              lock_timeout=None):
         if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", session_id):
@@ -201,50 +320,91 @@ class Tools:
         )
         if not keywords:
             return {"session_id": session_id, "keywords": 0}
+        explicit_label = _extract_keyword_label(raw, final_message)
 
-        with self.store.edit(lock_timeout=lock_timeout) as (hot, cold):
-            prior = hot["sessions"].get(session_id) or cold["sessions"].get(session_id)
-            if prior is None:
-                hot["meta"]["turn_count"] += 1
-            for key, node in keywords.items():
-                previous = hot["keywords"].get(key) or cold["keywords"].get(key, {})
-                session_ids = previous.get("sessions", ())
-                node["sessions"] = list(dict.fromkeys([session_id, *session_ids]))
-                edges = node["links"]
-                node["links"] = previous.get("links", {}).copy()
-                for relationship, targets in edges.items():
-                    for target in targets:
-                        _edge(node, target, relationship)
-                node["out"] = list(dict.fromkeys([*node["out"], *previous.get("out", ())]))
-                node["score"] = max(node["score"], previous.get("score", 0))
-                for field in ("ok", "fail"):
-                    node[field] = node[field] or previous.get(field, "")
-                if not node["where"]:
-                    for field in ("where", "hash", "line_hash", "window_hash"):
-                        node[field] = previous.get(field, "")
-                hot["keywords"][key] = node
-            for phrase, key in aliases.items():
-                old = hot["aliases"].get(phrase) or cold["aliases"].get(phrase)
-                if old and old != key and (old in hot["keywords"] or old in cold["keywords"]):
-                    _edge(hot["keywords"][key], old, "part_of")
-                hot["aliases"].setdefault(phrase, old or key)
-            previous_keys = prior.get("kws", ()) if prior else ()
-            hot["sessions"][session_id] = {
-                "ts": prior.get("ts", timestamp) if prior else timestamp,
-                "kws": list(dict.fromkeys([*keywords, *previous_keys])),
-                "delta": delta,
+        revisions = []
+        try:
+            with self.store.edit(lock_timeout=lock_timeout, changes_out=revisions) as (hot, cold):
+                existing_keywords = hot["keywords"].keys() | cold["keywords"].keys()
+                existing_aliases = {**cold["aliases"], **hot["aliases"]}
+                keywords, remap = _resolve_keyword_targets(
+                    keywords, existing_keywords, existing_aliases, explicit_label=explicit_label
+                )
+                if remap:
+                    aliases = {
+                        phrase: remap.get(target, target)
+                        for phrase, target in aliases.items()
+                    }
+                prior = hot["sessions"].get(session_id) or cold["sessions"].get(session_id)
+                if prior is None:
+                    hot["meta"]["turn_count"] += 1
+                for key, node in keywords.items():
+                    previous = hot["keywords"].get(key) or cold["keywords"].get(key, {})
+                    session_ids = previous.get("sessions", ())
+                    node["sessions"] = list(dict.fromkeys([session_id, *session_ids]))
+                    edges = node["links"]
+                    node["links"] = previous.get("links", {}).copy()
+                    for relationship, targets in edges.items():
+                        for target in targets:
+                            mapped = remap.get(target, target)
+                            if mapped != key:
+                                _edge(node, mapped, relationship)
+                    node["out"] = list(dict.fromkeys([*node["out"], *previous.get("out", ())]))
+                    node["score"] = max(node["score"], previous.get("score", 0))
+                    for field in ("ok", "fail"):
+                        node[field] = node[field] or previous.get(field, "")
+                    if not node["where"]:
+                        for field in ("where", "hash", "line_hash", "window_hash"):
+                            node[field] = previous.get(field, "")
+                    hot["keywords"][key] = node
+                for phrase, key in aliases.items():
+                    if key not in hot["keywords"] and key not in cold["keywords"]:
+                        continue
+                    old = hot["aliases"].get(phrase) or cold["aliases"].get(phrase)
+                    if old and old != key and (old in hot["keywords"] or old in cold["keywords"]):
+                        _edge(hot["keywords"][key], old, "part_of")
+                    hot["aliases"].setdefault(phrase, old or key)
+                previous_keys = prior.get("kws", ()) if prior else ()
+                hot["sessions"][session_id] = {
+                    "ts": prior.get("ts", timestamp) if prior else timestamp,
+                    "kws": list(dict.fromkeys([*keywords, *previous_keys])),
+                    "delta": delta,
+                }
+        except yaml_store.StorageLimitError as error:
+            self._record_revisions(
+                error.revisions, session_id=session_id,
+                default_reason="kge_compress_session", storage_warning=str(error),
+            )
+            self._maybe_backup()
+            return {
+                "session_id": session_id,
+                "keywords": len(keywords),
+                "warning": str(error),
+                "preserved_in_sqlite": True,
             }
+        self._record_revisions(revisions, session_id=session_id, default_reason="kge_compress_session")
+        self._maybe_backup()
         return {"session_id": session_id, "keywords": len(keywords)}
 
     def kge_link(self, src, dst, rel):
         if rel not in db.RELATIONS:
             raise ValueError("Unknown KeyGraph relationship")
         src, dst = db.slug_id(src), db.slug_id(dst)
-        with self.store.edit() as (hot, cold):
-            origin = hot["keywords"].get(src) or cold["keywords"].get(src)
-            if origin is None or dst not in hot["keywords"] and dst not in cold["keywords"]:
-                raise ValueError("Both keywords must exist")
-            _edge(origin, dst, rel)
+        revisions = []
+        try:
+            with self.store.edit(changes_out=revisions) as (hot, cold):
+                origin = hot["keywords"].get(src) or cold["keywords"].get(src)
+                if origin is None or dst not in hot["keywords"] and dst not in cold["keywords"]:
+                    raise ValueError("Both keywords must exist")
+                _edge(origin, dst, rel)
+        except yaml_store.StorageLimitError as error:
+            self._record_revisions(
+                error.revisions, default_reason=f"kge_link:{rel}", storage_warning=str(error),
+            )
+            self._maybe_backup()
+            return {"linked": False, "warning": str(error), "preserved_in_sqlite": True}
+        self._record_revisions(revisions, default_reason=f"kge_link:{rel}")
+        self._maybe_backup()
         return {"linked": True}
 
     def kge_alias(self, phrase, keyword):
@@ -256,10 +416,25 @@ class Tools:
         keyword = db.slug_id(keyword)
         if not phrase:
             raise ValueError("Expected a visible phrase")
-        with self.store.edit() as (hot, cold):
-            if keyword not in hot["keywords"] and keyword not in cold["keywords"]:
-                raise ValueError("Unknown keyword")
-            hot["aliases"][phrase] = keyword
+        revisions = []
+        try:
+            with self.store.edit(changes_out=revisions) as (hot, cold):
+                if keyword not in hot["keywords"] and keyword not in cold["keywords"]:
+                    raise ValueError("Unknown keyword")
+                hot["aliases"][phrase] = keyword
+        except yaml_store.StorageLimitError as error:
+            self._record_revisions(
+                error.revisions, default_reason="kge_alias", storage_warning=str(error),
+            )
+            self._maybe_backup()
+            return {
+                "phrase": phrase,
+                "keyword": keyword,
+                "warning": str(error),
+                "preserved_in_sqlite": True,
+            }
+        self._record_revisions(revisions, default_reason="kge_alias")
+        self._maybe_backup()
         return {"phrase": phrase, "keyword": keyword}
 
     def hook(self, event, name, *, lock_timeout=None):
@@ -307,6 +482,192 @@ class Tools:
         finally:
             os.close(fd)
         return candidate
+
+
+def _extract_explicit_tags(text):
+    if not isinstance(text, str) or "#" not in text:
+        return []
+    tags = []
+    for match in _EXPLICIT_TAG.finditer(text):
+        tag = match.group(1).casefold()
+        if any("a" <= ch <= "z" for ch in tag) and re.fullmatch(db.SLUG, tag):
+            if tag not in tags:
+                tags.append(tag)
+    return tags
+
+
+def _scan_label_lines(text):
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned = distiller.PRIVATE_TAG.sub("", text)
+    fence = None
+    skip = False
+    found = ""
+    for raw in cleaned.splitlines():
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence):
+                fence = None
+            continue
+        if line.startswith(("```", "~~~")):
+            fence = line[:3]
+            continue
+        if raw.startswith(("    ", "\t")):
+            continue
+        line = re.sub(r"^(?:[-*]\s+|\d+\.\s+)", "", line).lstrip("# ")
+        line = re.sub(r"^\*\*([^*]+)\*\*", r"\1", line)
+        if distiller.NOISE.match(line) or distiller.PRIVATE_FIELD.search(line) or distiller.PRIVATE_MARKER.search(line):
+            skip = True
+            continue
+        if skip:
+            continue
+        match = _KEYWORD_LABEL.fullmatch(line)
+        if match:
+            candidate = match.group(1).casefold()
+            if any("a" <= ch <= "z" for ch in candidate) and re.fullmatch(db.SLUG, candidate):
+                found = candidate
+    return found
+
+
+def _extract_keyword_label(raw, final_message=""):
+    found = ""
+    if isinstance(raw, str) and raw.strip():
+        lines = raw.splitlines()
+        first = next((line.lstrip() for line in lines if line.strip()), "")
+        if first.startswith("{"):
+            for line in lines:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                kind = record.get("type")
+                payload = record.get("payload")
+                texts = []
+                if kind == "event_msg" and isinstance(payload, dict):
+                    if payload.get("type") == "agent_message" and payload.get("phase") in (None, "final", "final_answer"):
+                        texts.append(payload.get("message"))
+                elif kind == "response_item" and isinstance(payload, dict) and payload.get("type") == "message":
+                    if payload.get("role") == "assistant" and payload.get("phase") in (None, "final", "final_answer"):
+                        content = payload.get("content", [])
+                        if isinstance(content, str):
+                            texts.append(content)
+                        elif isinstance(content, list):
+                            for item in content:
+                                if isinstance(item, dict) and item.get("type") in ("text", "output_text"):
+                                    texts.append(item.get("text"))
+                elif kind in ("assistant", "message"):
+                    message = record.get("message", record)
+                    if isinstance(message, dict) and message.get("role") == "assistant":
+                        content = message.get("content", [])
+                        if isinstance(content, str):
+                            texts.append(content)
+                        elif isinstance(content, list):
+                            for item in content:
+                                if isinstance(item, dict) and item.get("type") in ("text", "output_text"):
+                                    texts.append(item.get("text"))
+                for text in texts:
+                    label = _scan_label_lines(text)
+                    if label:
+                        found = label
+        else:
+            found = _scan_label_lines(raw) or found
+    if final_message:
+        found = _scan_label_lines(final_message) or found
+    return found
+
+
+def _find_unique_existing_slug(text, existing_keywords):
+    if not text or not existing_keywords:
+        return ""
+    lowered = text.casefold()
+    matches = []
+    for candidate in existing_keywords:
+        if len(candidate) < 5 or ("-" not in candidate and ":" not in candidate):
+            continue
+        if candidate not in lowered:
+            continue
+        if re.search(rf"(?<![a-z0-9_:-]){re.escape(candidate)}(?![a-z0-9_:-])", lowered):
+            matches.append(candidate)
+    return matches[0] if len(matches) == 1 else ""
+
+
+def _merge_distilled_node(base, incoming):
+    merged = base.copy()
+    if incoming.get("where"):
+        for field in ("where", "hash", "line_hash", "window_hash"):
+            if field in incoming:
+                merged[field] = incoming[field]
+    for field in ("ok", "fail"):
+        merged[field] = incoming.get(field) or base.get(field, "")
+    merged["out"] = list(dict.fromkeys([*incoming.get("out", ()), *base.get("out", ())]))
+    merged["score"] = max(base.get("score", 0), incoming.get("score", 0))
+    links = {rel: list(targets) for rel, targets in base.get("links", {}).items()}
+    merged["links"] = links
+    for relationship, targets in incoming.get("links", {}).items():
+        for target in targets:
+            _edge(merged, target, relationship)
+    merged["sessions"] = list(dict.fromkeys([*incoming.get("sessions", ()), *base.get("sessions", ())]))
+    return merged
+
+
+def _resolve_keyword_targets(keywords, existing_keywords, existing_aliases, *, explicit_label=""):
+    resolved = {}
+    remap = {}
+    single = len(keywords) == 1
+    for key, node in keywords.items():
+        target = key
+        if key not in existing_keywords and (single or not node.get("where")):
+            if explicit_label:
+                mapped_label = explicit_label
+                if explicit_label not in existing_keywords:
+                    alias_target = existing_aliases.get(recall.normalize(explicit_label))
+                    if alias_target in existing_keywords:
+                        mapped_label = alias_target
+                target = mapped_label
+            else:
+                tags = _extract_explicit_tags(node.get("ok", "")) or _extract_explicit_tags(node.get("fail", ""))
+                chosen = ""
+                for tag in tags:
+                    if tag in existing_keywords:
+                        chosen = tag
+                        break
+                    alias_target = existing_aliases.get(recall.normalize(tag))
+                    if alias_target in existing_keywords:
+                        chosen = alias_target
+                        break
+                if not chosen and tags:
+                    chosen = tags[0]
+                if not chosen and not node.get("where"):
+                    chosen = _find_unique_existing_slug(
+                        f"{node.get('ok', '')} {node.get('fail', '')}", existing_keywords
+                    )
+                if chosen:
+                    target = chosen
+        if target != key:
+            remap[key] = target
+        if target in resolved:
+            resolved[target] = _merge_distilled_node(resolved[target], node)
+        else:
+            resolved[target] = node
+    return resolved, remap
+
+
+def _is_sensitive_source(rel):
+    if recall.is_secret_path(rel):
+        return True
+    try:
+        from . import capture
+    except ImportError:
+        return False
+    checker = getattr(capture, "is_sensitive_file", None)
+    if checker is None:
+        return False
+    try:
+        return bool(checker(rel.as_posix() if hasattr(rel, "as_posix") else str(rel)))
+    except Exception:
+        return False
 
 
 def _edge(node, target, relationship):

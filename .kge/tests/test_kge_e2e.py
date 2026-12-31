@@ -156,7 +156,8 @@ class KGEEndToEnd(unittest.TestCase):
         self.assertGreater(saving, 0.8)
         self.cx.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         database = self.root / ".kge" / "memory.sqlite"
-        self.assertLess(database.stat().st_size, 100_000)
+        # Schema v7 adds immutable history tables + 3 external-content FTS5 indexes (~205 KB for 60 nodes/5 sessions).
+        self.assertLess(database.stat().st_size, 320_000)
         print(f"  benchmark: {tokens} estimated tokens, {saving:.2%} reduction, "
               f"{database.stat().st_size} SQLite bytes", file=sys.stderr)
         self.assertEqual(packer.pack(db.anchors(self.cx), token_cap=2), "")
@@ -340,6 +341,8 @@ class KGEEndToEnd(unittest.TestCase):
             "kge_expand", "kge_expand_many", "kge_pin", "kge_link", "kge_learn_alias", "kge_session_close",
             "kge_recall", "kge_get", "kge_compress_session", "kge_alias", "kge_graph_query",
             "kge_work_save", "kge_work_resume", "kge_check_status",
+            "kge_sessions", "kge_session_search", "kge_session_get", "kge_session_resume",
+            "kge_session_expand", "kge_session_timeline", "kge_memory_history", "kge_memory_health",
         })
         self.assertEqual(messages[4]["structuredContent"]["ok_note"], "Verified")
         self.assertTrue(messages[9]["isError"])

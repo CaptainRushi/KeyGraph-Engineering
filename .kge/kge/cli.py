@@ -10,9 +10,13 @@ if not __package__:
     __package__ = "kge"
 
 _fast_payload = None
-if (__name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("hook-")
+_self_resolved = Path(__file__).resolve()
+_self_parts = {part.casefold() for part in _self_resolved.parts}
+_is_pkg = ("site-packages" in _self_parts or "dist-packages" in _self_parts
+           or len(_self_resolved.parents) < 2 or _self_resolved.parents[1].name != ".kge")
+if (not _is_pkg and __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("hook-")
         and sys.argv[1] != "hook-yaml"):
-    _root = Path(__file__).resolve().parents[2]
+    _root = _self_resolved.parents[2]
     if (_root / ".kge" / "hook.sock").is_socket():
         from . import daemon
 
@@ -56,8 +60,14 @@ TEST_PATH = db.TEST_PATH
 CHECK_STATUS = "KGE_CHECK_EXIT="
 PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 HOOKS = ("hook-session-start", "hook-pre-prompt", "hook-post-tool", "hook-stop")
+HISTORY_COMMANDS = (
+    "sessions", "search", "session-search", "resume", "session-resume",
+    "timeline", "session-timeline", "session", "session-get", "session-expand",
+    "session-delete", "history", "memory-history", "health", "memory-health",
+    "backup", "backup-list", "backup-validate", "restore", "doctor", "migrate-legacy",
+)
 COMMANDS = (*HOOKS, "stats", "cochange", "daemon", "import-graphify", "graphify-index", "graphify-query",
-            "work-save", "work-resume")
+            "work-save", "work-resume", *HISTORY_COMMANDS)
 NON_EXECUTION_FLAGS = frozenset({
     "--help", "--version", "--collect-only", "--collectonly", "--co", "--list", "--list-tests",
     "--listtests", "--list-test-files", "--listtestfiles", "--dry-run", "--dryrun", "--no-run",
@@ -534,6 +544,389 @@ def stats(cx, root):
     }
 
 
+def _find_history_command(argv):
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--root":
+            i += 2
+            continue
+        if token.startswith("--root="):
+            i += 1
+            continue
+        if token in HISTORY_COMMANDS:
+            return token, [*argv[:i], *argv[i + 1:]]
+        return None, argv
+    return None, argv
+
+
+def _extract_subaction(argv, actions, value_flags):
+    remaining = []
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token in ("-h", "--help"):
+            return None, argv
+        if token in value_flags:
+            remaining.append(token)
+            if i + 1 < len(argv):
+                remaining.append(argv[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if any(token.startswith(flag + "=") for flag in value_flags):
+            remaining.append(token)
+            i += 1
+            continue
+        if token.startswith("-"):
+            remaining.append(token)
+            i += 1
+            continue
+        if token in actions:
+            return token, [*remaining, *argv[i + 1:]]
+        break
+    return None, argv
+
+
+def _confirm_prompt(message):
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input(message)
+    except EOFError:
+        return False
+    return answer.strip().lower() == "yes"
+
+
+def _cli_resume(cx, root, target, *, handoff=False, max_tokens=280, revision=None, agent="", all_branches=False):
+    from . import sessions, work
+
+    if target is None:
+        candidates = work.list_open_sessions(cx, root, all_branches=all_branches)
+        if not candidates:
+            return {"status": "none", "candidates": []}
+        if len(candidates) > 1:
+            return {
+                "status": "multiple",
+                "candidates": candidates,
+                "message": "Multiple unfinished sessions found; pass an ID to resume.",
+            }
+        item = candidates[0]
+        if item.get("kind") == "checkpoint" and item.get("task"):
+            res = work.resume(
+                cx, root, item["task"], session_id=item.get("session_id") or None,
+                revision=revision, handoff=handoff, max_tokens=max_tokens, current_agent=agent,
+            )
+            if not handoff and "handoff_yaml" not in res:
+                pkt = work.handoff(
+                    cx, root, item["task"], session_id=item.get("session_id") or None,
+                    current_agent=agent, max_tokens=max_tokens, revision=revision,
+                )
+                if "handoff_yaml" in pkt:
+                    res["handoff_yaml"] = pkt["handoff_yaml"]
+            return res
+        sid = item["session_id"]
+        if handoff:
+            return work.handoff(cx, root, session_id=sid, current_agent=agent, max_tokens=max_tokens, revision=revision)
+        sess = sessions.get_session(cx, root, sid)
+        pkt = work.handoff(cx, root, session_id=sid, current_agent=agent, max_tokens=max_tokens, revision=revision)
+        if pkt.get("session") == sid and "handoff_yaml" in pkt:
+            sess["handoff_yaml"] = pkt["handoff_yaml"]
+        return sess
+
+    try:
+        res = work.resume(
+            cx, root, target, revision=revision, handoff=handoff,
+            max_tokens=max_tokens, current_agent=agent,
+        )
+    except ValueError:
+        sess = sessions.get_session(cx, root, target)
+        if sess.get("status") == "found":
+            if handoff:
+                pkt = work.handoff(cx, root, session_id=target, current_agent=agent,
+                                   max_tokens=max_tokens, revision=revision)
+                if pkt.get("session") == target and pkt.get("status") != "missing":
+                    return pkt
+            return sess
+        raise
+    if res.get("status") != "missing":
+        if not handoff and "handoff_yaml" not in res:
+            pkt = work.handoff(
+                cx, root, target, current_agent=agent, max_tokens=max_tokens, revision=revision,
+            )
+            if "handoff_yaml" in pkt:
+                res["handoff_yaml"] = pkt["handoff_yaml"]
+        return res
+    sess = sessions.get_session(cx, root, target)
+    if sess.get("status") == "found":
+        if handoff:
+            pkt = work.handoff(cx, root, session_id=target, current_agent=agent,
+                               max_tokens=max_tokens, revision=revision)
+            if pkt.get("session") == target and pkt.get("status") != "missing":
+                return pkt
+        else:
+            pkt = work.handoff(cx, root, session_id=target, current_agent=agent,
+                               max_tokens=max_tokens, revision=revision)
+            if pkt.get("session") == target and "handoff_yaml" in pkt:
+                sess["handoff_yaml"] = pkt["handoff_yaml"]
+        return sess
+    return res
+
+
+def history_main(command, arguments):
+    import argparse
+
+    if command == "session":
+        sub, rest = _extract_subaction(
+            arguments, ("show", "expand", "delete"),
+            ("--root", "--event-limit", "--event-type", "--limit", "--offset", "--max-tokens"),
+        )
+        if sub is None:
+            parser = argparse.ArgumentParser(
+                prog="session", description="Inspect, expand, or delete persistent sessions."
+            )
+            parser.add_argument("action", choices=("show", "expand", "delete"))
+            parser.add_argument("id")
+            parser.parse_args(arguments)
+            return 2
+        command = {"show": "session-get", "expand": "session-expand", "delete": "session-delete"}[sub]
+        arguments = rest
+    elif command == "backup":
+        sub, rest = _extract_subaction(arguments, ("list", "validate"), ("--root", "--output", "--label", "--reason"))
+        if sub == "list":
+            command, arguments = "backup-list", rest
+        elif sub == "validate":
+            command, arguments = "backup-validate", rest
+
+    prog = {
+        "session-search": "search", "session-resume": "resume", "session-timeline": "timeline",
+        "memory-history": "history", "memory-health": "health",
+    }.get(command, command)
+    parser = argparse.ArgumentParser(prog=prog, description=f"KGE {prog} command")
+    parser.add_argument("--root", type=Path, default=None)
+
+    if command == "sessions":
+        parser.add_argument("--status", choices=db.SESSION_STATUSES)
+        parser.add_argument("--agent")
+        parser.add_argument("--branch")
+        parser.add_argument("--scope")
+        parser.add_argument("--label")
+        parser.add_argument("--keyword")
+        parser.add_argument("--since")
+        parser.add_argument("--until")
+        parser.add_argument("--incomplete", action="store_true")
+        parser.add_argument("--limit", type=int, default=25)
+        parser.add_argument("--offset", type=int, default=0)
+    elif command in ("search", "session-search"):
+        parser.add_argument("query", nargs="?", default="")
+        parser.add_argument("--since")
+        parser.add_argument("--until")
+        parser.add_argument("--agent")
+        parser.add_argument("--branch")
+        parser.add_argument("--scope")
+        parser.add_argument("--file")
+        parser.add_argument("--keyword")
+        parser.add_argument("--label")
+        parser.add_argument("--status", choices=db.SESSION_STATUSES)
+        parser.add_argument("--event-type")
+        parser.add_argument("--limit", type=int, default=15)
+        parser.add_argument("--offset", type=int, default=0)
+        parser.add_argument("--max-tokens", type=int)
+    elif command in ("resume", "session-resume"):
+        parser.add_argument("target", nargs="?")
+        parser.add_argument("--handoff", action="store_true")
+        parser.add_argument("--max-tokens", type=int, default=280)
+        parser.add_argument("--revision", type=int)
+        parser.add_argument("--agent", default="")
+        parser.add_argument("--all-branches", action="store_true")
+    elif command in ("timeline", "session-timeline"):
+        parser.add_argument("--yesterday", action="store_true")
+        parser.add_argument("--session-id")
+        parser.add_argument("--branch")
+        parser.add_argument("--agent")
+        parser.add_argument("--task")
+        parser.add_argument("--file")
+        parser.add_argument("--since")
+        parser.add_argument("--until")
+        parser.add_argument("--event-type")
+        parser.add_argument("--limit", type=int, default=50)
+        parser.add_argument("--offset", type=int, default=0)
+    elif command == "session-get":
+        parser.add_argument("target")
+        parser.add_argument("--event-limit", type=int, default=50)
+        parser.add_argument("--no-events", action="store_true")
+    elif command == "session-expand":
+        parser.add_argument("target")
+        parser.add_argument("--event-type")
+        parser.add_argument("--limit", type=int, default=50)
+        parser.add_argument("--offset", type=int, default=0)
+        parser.add_argument("--max-tokens", type=int)
+    elif command == "session-delete":
+        parser.add_argument("target")
+        parser.add_argument("--confirm", action="store_true")
+    elif command in ("history", "memory-history"):
+        parser.add_argument("keyword")
+        parser.add_argument("--store", choices=db.MEMORY_REVISION_STORES)
+        parser.add_argument("--limit", type=int, default=25)
+        parser.add_argument("--offset", type=int, default=0)
+    elif command in ("health", "memory-health", "backup-list", "doctor"):
+        pass
+    elif command == "backup":
+        parser.add_argument("--output")
+        parser.add_argument("--label", default="")
+        parser.add_argument("--reason", default="manual")
+        parser.add_argument("--no-prune", action="store_true")
+    elif command == "backup-validate":
+        parser.add_argument("target")
+    elif command == "restore":
+        parser.add_argument("target")
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--confirm", action="store_true")
+    elif command == "migrate-legacy":
+        parser.add_argument("--no-yaml", action="store_true")
+
+    args = parser.parse_intermixed_args(arguments)
+    root = args.root.resolve() if args.root is not None else _default_root()
+    exit_code = 0
+    try:
+        if command == "backup":
+            from . import backup
+
+            result = backup.create_backup(
+                root, label=args.label, reason=args.reason, output=args.output, prune=not args.no_prune
+            )
+        elif command == "backup-list":
+            from . import backup
+
+            result = backup.list_backups(root)
+        elif command == "backup-validate":
+            from . import backup
+
+            result = backup.validate_backup(args.target, root=root)
+            if not result.get("valid"):
+                exit_code = 1
+        elif command == "restore":
+            from . import backup
+
+            if not args.dry_run and not args.confirm:
+                if sys.stdin.isatty():
+                    if not _confirm_prompt(f"Restore backup '{args.target}'? Type 'yes' to confirm: "):
+                        print("KGE: Restore cancelled.", file=sys.stderr)
+                        return 1
+                else:
+                    print("KGE: Restoring a backup requires --confirm (or use --dry-run).", file=sys.stderr)
+                    return 1
+            result = backup.restore_backup(root, args.target, dry_run=args.dry_run, confirm=not args.dry_run)
+        elif command == "doctor":
+            from . import backup
+
+            result = backup.doctor(root)
+        elif command == "session-delete":
+            from . import backup, sessions
+
+            print(f"KGE: {backup.DELETION_POLICY_NOTE}", file=sys.stderr)
+            if not args.confirm:
+                if sys.stdin.isatty():
+                    if not _confirm_prompt(f"Delete session '{args.target}'? Type 'yes' to confirm: "):
+                        print("KGE: Deletion cancelled.", file=sys.stderr)
+                        return 1
+                else:
+                    print(
+                        f"KGE: Deleting a session requires --confirm. {backup.DELETION_POLICY_NOTE}",
+                        file=sys.stderr,
+                    )
+                    return 1
+            with closing(db.connect(root)) as cx:
+                result = sessions.delete_session(cx, root, args.target, confirm=True)
+            result["deletion_policy_note"] = backup.DELETION_POLICY_NOTE
+        else:
+            with closing(db.connect(root)) as cx:
+                if command == "sessions":
+                    from . import sessions
+
+                    result = sessions.list_sessions(
+                        cx, status=args.status, agent=args.agent, branch=args.branch, scope=args.scope,
+                        label=args.label, keyword=args.keyword, since=args.since, until=args.until,
+                        incomplete_only=args.incomplete, limit=args.limit, offset=args.offset,
+                    )
+                elif command in ("search", "session-search"):
+                    from . import search
+
+                    result = search.search_sessions(
+                        cx, args.query, since=args.since, until=args.until, agent=args.agent,
+                        branch=args.branch, scope=args.scope, file=args.file, keyword=args.keyword,
+                        label=args.label, status=args.status, event_type=args.event_type,
+                        limit=args.limit, offset=args.offset, max_tokens=args.max_tokens,
+                    )
+                elif command in ("resume", "session-resume"):
+                    result = _cli_resume(
+                        cx, root, args.target, handoff=args.handoff, max_tokens=args.max_tokens,
+                        revision=args.revision, agent=args.agent, all_branches=args.all_branches,
+                    )
+                elif command in ("timeline", "session-timeline"):
+                    from . import search
+
+                    since = "yesterday" if args.yesterday and not args.since else args.since
+                    result = search.session_timeline(
+                        cx, session_id=args.session_id, branch=args.branch, agent=args.agent,
+                        task=args.task, file=args.file, since=since, until=args.until,
+                        event_type=args.event_type, limit=args.limit, offset=args.offset,
+                    )
+                elif command == "session-get":
+                    from . import sessions
+
+                    result = sessions.get_session(
+                        cx, root, args.target, include_events=not args.no_events, event_limit=args.event_limit
+                    )
+                elif command == "session-expand":
+                    from . import sessions
+
+                    result = sessions.expand_session(
+                        cx, root, args.target, event_type=args.event_type,
+                        limit=args.limit, offset=args.offset, max_tokens=args.max_tokens,
+                    )
+                elif command in ("history", "memory-history"):
+                    from . import search
+
+                    result = search.memory_history(
+                        cx, args.keyword, store=args.store, limit=args.limit, offset=args.offset
+                    )
+                elif command in ("health", "memory-health"):
+                    from . import search
+
+                    result = search.memory_health(cx, root)
+                elif command == "migrate-legacy":
+                    from . import sessions
+
+                    result = sessions.import_legacy(cx, root, include_yaml=not args.no_yaml)
+                else:
+                    raise ValueError(f"Unknown command: {command}")
+    except (OSError, ValueError, TypeError, sqlite3.Error) as error:
+        print(f"KGE: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return exit_code
+
+
+def _default_root(cwd=None):
+    if not db.is_installed_package():
+        return db.ROOT
+    candidate = db.default_root(cwd)
+    import subprocess
+
+    try:
+        top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=candidate, capture_output=True, text=True, timeout=2, check=False,
+        )
+        if top.returncode == 0 and top.stdout.strip():
+            return Path(top.stdout.strip()).resolve()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return candidate
+
+
 def main():
     start = time.monotonic()
     if len(sys.argv) > 1 and (sys.argv[1].startswith("kge_") or sys.argv[1] == "hook-yaml"):
@@ -555,15 +948,19 @@ def main():
         print(f"\n{CHECK_STATUS}{result}", flush=True)
         return result if result >= 0 else 128 - result
     if len(sys.argv) == 2 and sys.argv[1] in (*HOOKS, "stats", "cochange"):
-        return run(sys.argv[1], db.ROOT, packer.DEFAULT_CAP, None, start)
+        return run(sys.argv[1], None if sys.argv[1] in HOOKS else _default_root(),
+                   packer.DEFAULT_CAP, None, start)
     if sys.argv[1:] == ["daemon"]:
-        return daemon_main(db.ROOT, 600)
+        return daemon_main(_default_root(), 600)
+    hist_cmd, hist_args = _find_history_command(sys.argv[1:])
+    if hist_cmd is not None:
+        return history_main(hist_cmd, hist_args)
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("source", nargs="?")
-    parser.add_argument("--root", type=Path, default=db.ROOT)
+    parser.add_argument("--root", type=Path, default=None)
     parser.add_argument("--token-cap", type=int, default=packer.DEFAULT_CAP)
     parser.add_argument("--context-window", type=int)
     parser.add_argument("--idle-seconds", type=float, default=600)
@@ -571,8 +968,13 @@ def main():
     parser.add_argument("--kind", default="callers", choices=("callers", "callees", "tests", "impact"))
     parser.add_argument("--depth", type=int, default=1)
     parser.add_argument("--limit", type=int, default=25)
-    args = parser.parse_args()
-    root = args.root.resolve()
+    parser.add_argument("--agent")
+    parser.add_argument("--completed", action="append")
+    parser.add_argument("--failed", action="append")
+    parser.add_argument("--pending", action="append")
+    parser.add_argument("--ref", action="append")
+    args = parser.parse_intermixed_args()
+    root = args.root.resolve() if args.root is not None else _default_root()
     if args.command == "daemon":
         return daemon_main(root, args.idle_seconds)
     if args.command in ("work-save", "work-resume"):
@@ -583,15 +985,45 @@ def main():
                 if args.command == "work-save":
                     if args.source is None:
                         parser.error("work-save requires a task ID and a JSON object on stdin")
-                    raw = sys.stdin.buffer.read(16 * 1024 + 1)
+                    has_flag_fields = any(
+                        value is not None
+                        for value in (args.agent, args.completed, args.failed, args.pending, args.ref)
+                    )
+                    if has_flag_fields and sys.stdin.isatty():
+                        raw = b""
+                    else:
+                        raw = sys.stdin.buffer.read(16 * 1024 + 1)
                     if len(raw) > 16 * 1024:
                         raise ValueError("Checkpoint JSON exceeds 16 KiB")
-                    fields = json.loads(raw)
+                    fields = json.loads(raw) if raw.strip() or not has_flag_fields else {}
                     if not isinstance(fields, dict):
                         raise ValueError("Expected a checkpoint JSON object")
+                    if args.agent is not None:
+                        fields["agent"] = args.agent
+                    if args.completed is not None:
+                        fields["completed"] = args.completed
+                    if args.failed is not None:
+                        fields["failed_attempts"] = args.failed
+                    if args.pending is not None:
+                        fields["pending"] = args.pending
+                    if args.ref is not None:
+                        fields["references"] = args.ref
                     result = work.save(cx, root, args.source, **fields)
                 else:
-                    result = work.resume(cx, root, args.source)
+                    task = args.source
+                    if task is None and not sys.stdin.isatty():
+                        raw = sys.stdin.buffer.read(16 * 1024 + 1)
+                        if len(raw) > 16 * 1024:
+                            raise ValueError("Resume JSON exceeds 16 KiB")
+                        if raw.strip():
+                            fields = json.loads(raw)
+                            if not isinstance(fields, dict):
+                                raise ValueError("Expected a resume JSON object")
+                            if "task" in fields and fields["task"] is not None:
+                                if not isinstance(fields["task"], str) or not fields["task"].strip():
+                                    raise ValueError("Invalid task in resume JSON")
+                                task = fields["task"].strip()
+                    result = work.resume(cx, root, task)
         except (OSError, ValueError, TypeError, sqlite3.Error) as error:
             print(f"KGE: {error}", file=sys.stderr)
             return 1
@@ -631,11 +1063,14 @@ def main():
 def verification_parser(command, *, for_hook=False):
     import argparse
 
-    parser = argparse.ArgumentParser(prog=command, add_help=not for_hook, allow_abbrev=False,
-                                     exit_on_error=not for_hook,
-                                     usage=f"{command} [--root ROOT] [--task TASK] -- COMMAND [ARG ...]")
+    parser = argparse.ArgumentParser(
+        prog=command, add_help=not for_hook, allow_abbrev=False,
+        exit_on_error=not for_hook,
+        usage=f"{command} [--root ROOT] [--task TASK] [--session-id ID] -- COMMAND [ARG ...]",
+    )
     parser.add_argument("--root", type=Path)
     parser.add_argument("--task")
+    parser.add_argument("--session-id")
     return parser
 
 
@@ -650,10 +1085,11 @@ def verification_main():
     kinds = runner_checks(argv)
     if not kinds or wrapped_runner(argv) or verified_runner(argv):
         parser.error("Expected a supported test or typecheck runner")
-    root, cwd = (options.root or db.ROOT).resolve(), Path.cwd().resolve()
+    root = options.root.resolve() if options.root is not None else _default_root()
+    cwd = Path.cwd().resolve()
     try:
         if command == "verify":
-            return verification.verify(root, argv, kinds[0], task=options.task, cwd=cwd)
+            return verification.verify(root, argv, kinds[0], task=options.task, cwd=cwd, session_id=options.session_id)
         with closing(db.connect(root)) as cx:
             result = verification.status(cx, root, argv, task=options.task, cwd=cwd)
         print(json.dumps(result))
@@ -683,7 +1119,7 @@ def yaml_main():
     subcommands = commands.add_subparsers(dest="command", required=True)
     for command in (*tools.YAML_TOOLS, "hook-yaml"):
         parser = subcommands.add_parser(command)
-        parser.add_argument("--root", type=Path, default=db.ROOT)
+        parser.add_argument("--root", type=Path, default=None)
         if command == "kge_recall":
             parser.add_argument("prompt")
             parser.add_argument("--max-tokens", type=int, default=recall.DEFAULT_BUDGET)
@@ -703,8 +1139,9 @@ def yaml_main():
             parser.add_argument("event", choices=("SessionStart", "UserPromptSubmit", "Stop"))
     options = vars(commands.parse_args())
     root = options.pop("root")
+    root = root.resolve() if root is not None else _default_root()
     command = options.pop("command")
-    client = tools.for_root(root.resolve())
+    client = tools.for_root(root)
     try:
         if command == "hook-yaml":
             result = client.hook(json.load(sys.stdin), options["event"])
@@ -786,6 +1223,9 @@ def run(command, root, cap, window, start):
     try:
         event = ({} if command in ("stats", "cochange") else json.loads(_fast_payload)
                  if _fast_payload is not None else json.load(sys.stdin))
+        if root is None:
+            event_cwd = event.get("cwd") if isinstance(event, dict) else None
+            root = _default_root(event_cwd if isinstance(event_cwd, str) and event_cwd else None)
         result = execute(command, root, cap, window, start, event, accepted=accepted)
         result = hook_memory.finish(command, root, event, result, cap, window,
                                     retry_accepted=bool(accepted))

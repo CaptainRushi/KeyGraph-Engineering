@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 import time
 
@@ -27,6 +28,29 @@ SECTIONS = ("keywords", "aliases", "sessions")
 _MAYBE_DEEP = re.compile(r"^(?:  ){17,}", re.M)
 _MAYBE_DEEP_FLOW = re.compile(r"(?:\[\s*){17,}|(?:\{\s*){17,}")
 _MAYBE_ANCHOR_ALIAS = re.compile(r"(?:^|[\s\[{,:\-?])[&*][^\s,\[\]{}]", re.M)
+
+
+class StorageLimitError(ValueError):
+    """Raised when a compact YAML file would exceed MAX_YAML_BYTES."""
+
+    def __init__(self, message, *, path="", size=0, limit=MAX_YAML_BYTES, revisions=None, evicted=None):
+        super().__init__(message)
+        self.path = path
+        self.size = size
+        self.limit = limit
+        self.revisions = list(revisions or ())
+        self.evicted = list(evicted or ())
+
+
+def _chmod_0600(fd_or_path):
+    if os.name == "posix":
+        try:
+            if isinstance(fd_or_path, int):
+                os.fchmod(fd_or_path, 0o600)
+            else:
+                os.chmod(fd_or_path, 0o600)
+        except OSError:
+            pass
 
 
 class _NoAliasDumper(DUMPER):
@@ -209,6 +233,7 @@ def _locked(path, timeout=None):
     with os.fdopen(fd, "r+b") as lock:
         if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
             raise ValueError(f"Expected regular lock file at {path.name}")
+        _chmod_0600(lock.fileno())
         deadline = time.monotonic() + (LOCK_TIMEOUT if timeout is None else timeout)
         if os.name == "nt":
             import msvcrt
@@ -236,17 +261,30 @@ def _locked(path, timeout=None):
         yield
 
 
-def _replace(path, memory):
+def _serialize(memory):
     try:
         contents = json.dumps(memory, ensure_ascii=True, allow_nan=False, indent=2) + "\n"
     except (TypeError, ValueError):
         # Preserve safe YAML values in unknown fields from existing hand-edited snapshots.
         contents = dump(memory)
+    return contents.encode("utf-8")
+
+
+def _replace(path, memory, *, encoded=None, revisions=None, evicted=None):
+    if encoded is None:
+        encoded = _serialize(memory)
+    if len(encoded) > MAX_YAML_BYTES:
+        raise StorageLimitError(
+            f"KGE YAML exceeds size limit in {path.name} ({len(encoded)} > {MAX_YAML_BYTES} bytes)",
+            path=path.name, size=len(encoded), limit=MAX_YAML_BYTES,
+            revisions=revisions, evicted=evicted,
+        )
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(temp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as target:
-            target.write(contents)
+        _chmod_0600(fd)
+        with os.fdopen(fd, "wb") as target:
+            target.write(encoded)
             target.flush()
             os.fsync(target.fileno())
         os.replace(temporary, path)
@@ -280,6 +318,130 @@ def _latest_ts(node, *session_maps):
     return latest
 
 
+def _diff_revisions(hot_before, cold_before, hot_after, cold_after, archived_hot, evicted_cold):
+    revisions = []
+    hb_kw, cb_kw = hot_before["keywords"], cold_before["keywords"]
+    ha_kw, ca_kw = hot_after["keywords"], cold_after["keywords"]
+    all_kw = sorted(hb_kw.keys() | cb_kw.keys() | ha_kw.keys() | ca_kw.keys() | evicted_cold.keys())
+    for kw in all_kw:
+        in_hb = kw in hb_kw
+        in_cb = kw in cb_kw
+        in_ha = kw in ha_kw
+        in_ca = kw in ca_kw
+        prev = hb_kw[kw] if in_hb else (cb_kw[kw] if in_cb else None)
+        curr = ha_kw[kw] if in_ha else (ca_kw[kw] if in_ca else None)
+        if prev is None and curr is None:
+            evicted_node = evicted_cold.get(kw)
+            revisions.append({
+                "keyword": kw,
+                "change_type": "delete",
+                "previous": copy.deepcopy(evicted_node) if evicted_node is not None else None,
+                "new": None,
+                "reason": "cold_limit_eviction",
+            })
+            continue
+        if prev is None:
+            if in_ha:
+                revisions.append({
+                    "keyword": kw,
+                    "change_type": "create",
+                    "previous": None,
+                    "new": copy.deepcopy(curr),
+                    "reason": "",
+                })
+            else:
+                revisions.append({
+                    "keyword": kw,
+                    "change_type": "archive",
+                    "previous": None,
+                    "new": copy.deepcopy(curr),
+                    "reason": archived_hot.get(kw, "archive_insert"),
+                })
+        elif curr is None:
+            reason = "cold_limit_eviction" if kw in evicted_cold else "deleted"
+            revisions.append({
+                "keyword": kw,
+                "change_type": "delete",
+                "previous": copy.deepcopy(prev),
+                "new": None,
+                "reason": reason,
+            })
+        elif in_hb and not in_ha and in_ca:
+            revisions.append({
+                "keyword": kw,
+                "change_type": "archive",
+                "previous": copy.deepcopy(prev),
+                "new": copy.deepcopy(curr),
+                "reason": archived_hot.get(kw, "hot_limit_eviction"),
+            })
+        elif in_cb and not in_hb and in_ha:
+            revisions.append({
+                "keyword": kw,
+                "change_type": "revive",
+                "previous": copy.deepcopy(prev),
+                "new": copy.deepcopy(curr),
+                "reason": "revived_from_archive",
+            })
+        elif prev != curr:
+            reason = "archive_update" if (in_ca and not in_ha) else ""
+            revisions.append({
+                "keyword": kw,
+                "change_type": "update",
+                "previous": copy.deepcopy(prev),
+                "new": copy.deepcopy(curr),
+                "reason": reason,
+            })
+
+    hb_al, cb_al = hot_before["aliases"], cold_before["aliases"]
+    ha_al, ca_al = hot_after["aliases"], cold_after["aliases"]
+    for phrase in sorted(hb_al.keys() | cb_al.keys() | ha_al.keys() | ca_al.keys()):
+        prev_target = hb_al.get(phrase) if phrase in hb_al else cb_al.get(phrase)
+        curr_target = ha_al.get(phrase) if phrase in ha_al else ca_al.get(phrase)
+        if prev_target == curr_target:
+            if (phrase in hb_al) and (phrase not in ha_al) and (phrase in ca_al):
+                revisions.append({
+                    "keyword": f"alias:{phrase}",
+                    "change_type": "archive",
+                    "previous": {"phrase": phrase, "target": prev_target},
+                    "new": {"phrase": phrase, "target": curr_target},
+                    "reason": "alias_archived",
+                })
+            elif (phrase in cb_al) and (phrase not in hb_al) and (phrase in ha_al):
+                revisions.append({
+                    "keyword": f"alias:{phrase}",
+                    "change_type": "revive",
+                    "previous": {"phrase": phrase, "target": prev_target},
+                    "new": {"phrase": phrase, "target": curr_target},
+                    "reason": "alias_revived",
+                })
+            continue
+        if prev_target is None:
+            revisions.append({
+                "keyword": f"alias:{phrase}",
+                "change_type": "create",
+                "previous": None,
+                "new": {"phrase": phrase, "target": curr_target},
+                "reason": "alias_created",
+            })
+        elif curr_target is None:
+            revisions.append({
+                "keyword": f"alias:{phrase}",
+                "change_type": "delete",
+                "previous": {"phrase": phrase, "target": prev_target},
+                "new": None,
+                "reason": "alias_evicted_or_deleted",
+            })
+        else:
+            revisions.append({
+                "keyword": f"alias:{phrase}",
+                "change_type": "update",
+                "previous": {"phrase": phrase, "target": prev_target},
+                "new": {"phrase": phrase, "target": curr_target},
+                "reason": "alias_updated",
+            })
+    return revisions
+
+
 class Store:
     def __init__(self, directory, *, root=None):
         self.directory = Path(directory)
@@ -287,6 +449,8 @@ class Store:
         self.path = self.directory / "memory.yaml"
         self.archive_path = self.directory / "archive.yaml"
         self._cache = {}
+        self.last_changes = []
+        self.last_evicted = []
 
     def load(self, *, archive=False):
         """Return a read-only-by-convention snapshot, reloaded after atomic replacement."""
@@ -300,11 +464,18 @@ class Store:
         return cached[1]
 
     @contextmanager
-    def edit(self, *, lock_timeout=None):
-        """Hold one lock for reads, edits and replacements across both files."""
+    def edit(self, *, lock_timeout=None, on_change=None, changes_out=None):
+        """Hold one lock for reads, edits and replacements across both files.
+
+        Optional ``on_change(revisions)`` is invoked strictly after ``memory.lock``
+        is released so callers can record SQLite revisions without nested locks.
+        """
         _check_directory(self.directory, self.root)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         _check_directory(self.directory, self.root)
+        revisions = []
+        evicted_list = []
+        evicted_cold = {}
         with _locked(self.directory / "memory.lock", lock_timeout):
             hot = _load(self.path)
             cold = _load(self.archive_path)
@@ -317,10 +488,12 @@ class Store:
             for phrase in hot["aliases"]:
                 cold["aliases"].pop(phrase, None)
 
+            archived_hot = {}
             if len(hot["keywords"]) > HOT_LIMIT:
                 for keyword, node in list(hot["keywords"].items()):
                     if node.get("score", 0) < COLD_SCORE:
                         cold["keywords"][keyword] = hot["keywords"].pop(keyword)
+                        archived_hot[keyword] = "cold_score_eviction"
             if len(hot["keywords"]) > HOT_LIMIT:
                 overflow = len(hot["keywords"]) - HOT_LIMIT
                 evict = sorted(
@@ -329,6 +502,7 @@ class Store:
                 )[:overflow]
                 for keyword in evict:
                     cold["keywords"][keyword] = hot["keywords"].pop(keyword)
+                    archived_hot[keyword] = "hot_limit_eviction"
 
             if len(cold["keywords"]) > COLD_LIMIT:
                 drop = len(cold["keywords"]) - COLD_LIMIT
@@ -338,7 +512,7 @@ class Store:
                                      _latest_ts(cold["keywords"][key], cold["sessions"], hot["sessions"]), key),
                 )[:drop]
                 for keyword in oldest:
-                    cold["keywords"].pop(keyword, None)
+                    evicted_cold[keyword] = cold["keywords"].pop(keyword, None)
                 for phrase, keyword in list(cold["aliases"].items()):
                     if keyword not in cold["keywords"] and keyword not in hot["keywords"]:
                         del cold["aliases"][phrase]
@@ -362,24 +536,70 @@ class Store:
             for sid in hot["sessions"].keys() & (cold_sessions - hot_sessions):
                 del hot["sessions"][sid]
 
-            # Publish the destination of archived entries before removing their hot copies.
-            if cold != cold_before:
-                _replace(self.archive_path, cold)
-            if hot != hot_before:
-                _replace(self.path, hot)
+            cold_changed = cold != cold_before
+            hot_changed = hot != hot_before
+            if cold_changed or hot_changed or evicted_cold:
+                revisions = _diff_revisions(hot_before, cold_before, hot, cold, archived_hot, evicted_cold)
+                evicted_list = [r for r in revisions if r.get("reason") == "cold_limit_eviction"]
+                # Validate both serialized payloads before replacing either file so
+                # a MAX_YAML_BYTES overflow leaves YAML consistent and carries revisions.
+                encoded_cold = _serialize(cold) if cold_changed else None
+                encoded_hot = _serialize(hot) if hot_changed else None
+                if encoded_cold is not None and len(encoded_cold) > MAX_YAML_BYTES:
+                    raise StorageLimitError(
+                        f"KGE YAML exceeds size limit in {self.archive_path.name} "
+                        f"({len(encoded_cold)} > {MAX_YAML_BYTES} bytes)",
+                        path=self.archive_path.name, size=len(encoded_cold), limit=MAX_YAML_BYTES,
+                        revisions=revisions, evicted=evicted_list,
+                    )
+                if encoded_hot is not None and len(encoded_hot) > MAX_YAML_BYTES:
+                    raise StorageLimitError(
+                        f"KGE YAML exceeds size limit in {self.path.name} "
+                        f"({len(encoded_hot)} > {MAX_YAML_BYTES} bytes)",
+                        path=self.path.name, size=len(encoded_hot), limit=MAX_YAML_BYTES,
+                        revisions=revisions, evicted=evicted_list,
+                    )
+                # Publish the destination of archived entries before removing their hot copies.
+                if cold_changed:
+                    _replace(self.archive_path, cold, encoded=encoded_cold,
+                             revisions=revisions, evicted=evicted_list)
+                if hot_changed:
+                    _replace(self.path, hot, encoded=encoded_hot,
+                             revisions=revisions, evicted=evicted_list)
 
-    def save(self, changes):
+        self.last_changes = revisions
+        self.last_evicted = evicted_list
+        if changes_out is not None:
+            changes_out.extend(revisions)
+        if evicted_cold and on_change is None and changes_out is None:
+            sample = ", ".join(sorted(evicted_cold)[:5])
+            sys.stderr.write(
+                f"KGE warning: archive.yaml exceeded COLD_LIMIT ({COLD_LIMIT}); "
+                f"evicted {len(evicted_cold)} oldest entries ({sample})\n"
+            )
+        if on_change is not None and revisions:
+            on_change(revisions)
+
+    def save(self, changes, *, lock_timeout=None, on_change=None, changes_out=None):
         """Merge a patch by keyword, alias and session ID under the writer lock."""
-        with self.edit() as (hot, _):
+        collected = [] if changes_out is None else changes_out
+        with self.edit(lock_timeout=lock_timeout, on_change=on_change, changes_out=collected) as (hot, _):
             for section in SECTIONS:
                 hot[section].update(changes.get(section, {}))
             count = changes.get("meta", {}).get("turn_count", 0)
             hot["meta"]["turn_count"] = max(hot["meta"]["turn_count"], count)
+        if on_change is None and changes_out is None and self.last_evicted:
+            sample = ", ".join(r["keyword"] for r in self.last_evicted[:5])
+            sys.stderr.write(
+                f"KGE warning: archive.yaml exceeded COLD_LIMIT ({COLD_LIMIT}); "
+                f"evicted {len(self.last_evicted)} oldest entries ({sample})\n"
+            )
+        return collected
 
 
 def load(directory):
     return Store(directory).load()
 
 
-def save(directory, changes):
-    Store(directory).save(changes)
+def save(directory, changes, *, lock_timeout=None, on_change=None):
+    return Store(directory).save(changes, lock_timeout=lock_timeout, on_change=on_change)
