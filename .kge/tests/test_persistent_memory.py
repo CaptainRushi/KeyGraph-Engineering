@@ -431,6 +431,20 @@ class PersistentMemoryTests(unittest.TestCase):
         self.assertIn("s-prose", week_ids)
         self.assertNotIn("s-exact", week_ids)
 
+        # Literal dotfile queries must not expand via filler-dropped relaxed OR or synonym fallback.
+        sessions.start_session(
+            self.cx, self.root, "s-cfg",
+            goal="Legacy config limits and environment setup in next.config.ts",
+            keywords=["note-limits", "note-next-config"], timestamp=now,
+        )
+        sessions.start_session(
+            self.cx, self.root, "s-tw",
+            goal="Tailwind astryx design config tweaks",
+            keywords=["tailwind-astryx-design"], timestamp=now,
+        )
+        dot_res = search.search_sessions(self.cx, ".env.local", limit=5)
+        self.assertEqual(dot_res["results"], [])
+
     def test_privacy_and_secret_filtering_across_all_history_tables(self):
         secrets = [
             "sk-ant-api03-SUPERSECRETKEY1234567890",

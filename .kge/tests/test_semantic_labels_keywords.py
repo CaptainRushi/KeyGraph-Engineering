@@ -323,6 +323,8 @@ class LabelsAndKeywordsTests(unittest.TestCase):
         self.assertTrue(self.client.kge_get("pdf-font")["stale"])
 
     def test_semantic_index_incremental_and_model_isolation(self):
+        import os
+
         class FakeEmbedder:
             name = "fake"
 
@@ -338,30 +340,35 @@ class LabelsAndKeywordsTests(unittest.TestCase):
             def embed_query(self, text):
                 return [1.0, self.offset, 0.0]
 
-        self.client.kge_save("alpha", ok="First note")
-        self.client.kge_save("beta", ok="Second note")
-        mem = self.client._all_memory()
-        e1 = FakeEmbedder("model-a")
-        with closing(db.connect(self.root)) as cx:
-            r1 = semantic_index.reindex(cx, mem, e1)
-            self.assertEqual(r1["indexed"], 2)
-            self.assertEqual(e1.calls, 2)
-            r2 = semantic_index.reindex(cx, mem, e1)
-            self.assertEqual(r2["indexed"], 0)
-            self.assertEqual(r2["skipped"], 2)
-            self.assertEqual(e1.calls, 2)
+        with patch.dict(os.environ, {"KGE_SEMANTIC_BACKEND": "none"}):
+            self.client.kge_save("alpha", ok="First note")
+            self.client.kge_save("beta", ok="Second note")
+            mem = self.client._all_memory()
+            e1 = FakeEmbedder("model-a")
+            with closing(db.connect(self.root)) as cx:
+                r1 = semantic_index.reindex(cx, mem, e1)
+                self.assertEqual(r1["indexed"], 2)
+                self.assertEqual(e1.calls, 2)
+                r2 = semantic_index.reindex(cx, mem, e1)
+                self.assertEqual(r2["indexed"], 0)
+                self.assertEqual(r2["skipped"], 2)
+                self.assertEqual(e1.calls, 2)
 
-            # Switching model_id stores separate vectors without mixing.
-            e2 = FakeEmbedder("model-b", offset=0.5)
-            r3 = semantic_index.reindex(cx, mem, e2)
-            self.assertEqual(r3["indexed"], 2)
-            count = cx.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0]
-            self.assertEqual(count, 4)
+                # Switching model_id stores separate vectors without mixing.
+                e2 = FakeEmbedder("model-b", offset=0.5)
+                r3 = semantic_index.reindex(cx, mem, e2)
+                self.assertEqual(r3["indexed"], 2)
+                count = cx.execute(
+                    "SELECT COUNT(*) FROM memory_embeddings WHERE model_id IN ('model-a', 'model-b')"
+                ).fetchone()[0]
+                self.assertEqual(count, 4)
+                total = cx.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0]
+                self.assertEqual(total, 4)
 
-            # Removing an entry deletes its stale row.
-            del mem["keywords"]["beta"]
-            r4 = semantic_index.reindex(cx, mem, e1)
-            self.assertEqual(r4["removed"], 1)
+                # Removing an entry deletes its stale row.
+                del mem["keywords"]["beta"]
+                r4 = semantic_index.reindex(cx, mem, e1)
+                self.assertEqual(r4["removed"], 1)
 
     @unittest.skipUnless(_fastembed_cached(), "fastembed model is not cached locally")
     def test_real_fastembed_semantic_recall_and_negative_guard(self):

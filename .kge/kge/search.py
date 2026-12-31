@@ -1166,8 +1166,12 @@ def search_sessions(
             else:
                 ranked[sid] = (2, score, row, "fts5", ev_hits)
 
+    # Dotfile queries (e.g. ".env.local") are literal filenames; never expand via
+    # filler-dropped relaxed OR or synonym fallback (which turns "env" into "config").
+    is_dotfile_query = bool(re.match(r"^\.[A-Za-z0-9][A-Za-z0-9._-]*$", stripped))
+
     # Relaxed FTS5 OR if strict AND returned fewer than requested window
-    if len(ranked) < offset + limit and (len(sub_tokens) > 1 or sub_tokens != [t.lower() for t in raw_tokens]):
+    if not is_dotfile_query and len(ranked) < offset + limit and (len(sub_tokens) > 1 or sub_tokens != [t.lower() for t in raw_tokens]):
         or_terms = q_specific_words if q_specific_words else (sub_tokens or raw_tokens)
         or_expr = _build_fts_expr(or_terms, op="OR")
         if or_expr and or_expr != and_expr:
@@ -1193,7 +1197,7 @@ def search_sessions(
                     ranked[sid] = (2, score * 0.8, row, "fts5", ev_hits)
 
     # 4: Semantic / synonym / stem / char-trigram fallback when fewer than limit hits
-    if len(ranked) < offset + limit:
+    if not is_dotfile_query and len(ranked) < offset + limit:
         q_words, q_stems, q_groups = _tokenize_for_sim(stripped)
         q_trigrams = _char_trigrams(stripped)
         fallback_rows = {}
