@@ -181,9 +181,9 @@ print(json.dumps({{"pin_err": pin["result"].get("isError", False),
         self.assertIn("Explicit SQLite decision", response)
         context = run_hook("hook-pre-prompt", prompt, "--token-cap", "35")
         self.assertLessEqual(packer.est_tokens(context["hookSpecificOutput"]["additionalContext"]), 35)
-        recalled_memory = self.client.kge_recall("preserve integer cents #rounding-policy")
-        self.assertIn("Explicit SQLite decision", recalled_memory)
-        self.assertIn("Preserve integer cents", recalled_memory)
+        recalled = self.client.kge_recall("preserve integer cents #rounding-policy")
+        self.assertIn("Explicit SQLite decision", recalled)
+        self.assertIn("Preserve integer cents", recalled)
 
         outside = self.root / "other.md"
         outside.write_text("Outside allowed files\n")
@@ -327,7 +327,7 @@ print(json.dumps({{"pin_err": pin["result"].get("isError", False),
         self.assertEqual(len(self.client.store.load()["keywords"]), yaml_store.HOT_LIMIT)
         self.assertEqual(len(self.client.store.load(archive=True)["keywords"]), 50)
 
-    def test_hook_source_rejects_cross_project_and_symlink_transcripts(self):
+    def test_hook_transcript_rejects_cross_project_and_symlink_transcripts(self):
         codex_home = self.base / "codex"
         claude_home = self.base / "claude"
         (codex_home / "sessions").mkdir(parents=True)

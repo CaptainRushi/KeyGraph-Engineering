@@ -79,7 +79,7 @@ class UpgradeTests(unittest.TestCase):
             """)
         for _ in range(2):
             with closing(db.connect(root)) as upgraded:
-                self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], 6)
+                self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
                 self.assertEqual(upgraded.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
                 self.assertEqual(upgraded.execute("PRAGMA journal_mode").fetchone()[0], "wal")
                 self.assertEqual(
@@ -461,7 +461,7 @@ class UpgradeTests(unittest.TestCase):
                 INSERT INTO aliases(phrase,kind,target) VALUES ('feature term','kw','#feat');
             """)
         with closing(db.connect(root)) as upgraded:
-            self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
             self.assertEqual(
                 upgraded.execute("SELECT scope FROM aliases WHERE phrase='feature term'").fetchone()[0], "feature"
             )

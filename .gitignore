@@ -6,6 +6,8 @@ __pycache__/
 .kge/archive.yaml
 .kge/memory.lock
 .kge/*.yaml.tmp
+.kge/backups/
+.kge/.restore-staging-*/
 /build/
 /dist/
 *.egg-info/

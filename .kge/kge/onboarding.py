@@ -27,6 +27,7 @@ RULES_BLOCK = """## KGE memory
 """
 LOCAL_FILES = (
     "/.kge/memory.sqlite", "/.kge/memory.sqlite-*", "/.kge/memory.yaml", "/.kge/archive.yaml",
+    "/.kge/backups/", "/.kge/.restore-staging-*/",
     "/.kge/memory.lock", "/.kge/hook.sock", "/.kge/.*.yaml.*.tmp", "/.kge/config.json",
 )
 

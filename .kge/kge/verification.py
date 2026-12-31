@@ -92,10 +92,18 @@ def stream_check(argv, directory):
     return code, tail.decode("utf-8", errors="replace"), destination is not None
 
 
-def verify(root, argv, kind, *, task=None, cwd=None):
+def _durable_ctx(cx):
+    durable = getattr(db, "durable_write", None)
+    return durable(cx) if durable is not None else db.write(cx)
+
+
+def verify(root, argv, kind, *, task=None, cwd=None, session_id=None):
     # Share the shell hook's runner and empty-test detection with the explicit wrapper.
     from .cli import GO_TEST_SUMMARY, empty_test_run, reported_status
 
+    if session_id is not None and (not isinstance(session_id, str) or len(session_id) > 128
+                                   or any(ord(char) < 32 for char in session_id)):
+        raise ValueError("Invalid session ID")
     key, directory = invocation(root, argv, cwd)
     scope = db.work_scope(root)
     name = db.slug_id(task) if task is not None else ""
@@ -123,36 +131,113 @@ def verify(root, argv, kind, *, task=None, cwd=None):
         result, reason = "unverified", "Runner exited successfully without a recognized test summary"
     else:
         result = "passed"
-    with closing(db.connect(root)) as cx, db.write(cx):
-        cx.execute("""
-            INSERT INTO check_receipts VALUES (?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(scope,task,invocation) DO UPDATE SET
-                result=excluded.result,snapshot=excluded.snapshot,exit_code=excluded.exit_code,
-                finished=excluded.finished,reason=excluded.reason
-            WHERE excluded.finished>=check_receipts.finished
-        """, (scope, name, key, kind, runner_label(argv), result, before if unchanged else "", code, finished,
-              reason))
-        # Evict ad-hoc and closed-task receipts globally while keeping bounded evidence per open checkpoint.
-        cx.execute("""
-            DELETE FROM check_receipts WHERE (scope,task,invocation) IN (
-                SELECT r.scope,r.task,r.invocation FROM check_receipts r
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM work_checkpoints w
-                    WHERE w.scope=r.scope AND w.task=r.task AND w.status='open'
+    label = runner_label(argv)
+    snapshot = before if unchanged else ""
+    owner_session = session_id or ""
+    with closing(db.connect(root)) as cx:
+        with _durable_ctx(cx):
+            cx.execute("""
+                INSERT INTO check_receipts VALUES (?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(scope,task,invocation) DO UPDATE SET
+                    result=excluded.result,snapshot=excluded.snapshot,exit_code=excluded.exit_code,
+                    finished=excluded.finished,reason=excluded.reason
+                WHERE excluded.finished>=check_receipts.finished
+            """, (scope, name, key, kind, label, result, snapshot, code, finished, reason))
+            # Evict ad-hoc and closed-task receipts globally while keeping bounded evidence per open checkpoint.
+            cx.execute("""
+                DELETE FROM check_receipts WHERE (scope,task,invocation) IN (
+                    SELECT r.scope,r.task,r.invocation FROM check_receipts r
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM work_checkpoints w
+                        WHERE w.scope=r.scope AND w.task=r.task AND w.status='open'
+                    )
+                    ORDER BY r.finished DESC,r.scope,r.task,r.invocation LIMIT -1 OFFSET ?
                 )
-                ORDER BY r.finished DESC,r.scope,r.task,r.invocation LIMIT -1 OFFSET ?
-            )
-        """, (RECEIPT_LIMIT,))
-        cx.execute("""
-            DELETE FROM check_receipts WHERE (scope,task,invocation) IN (
-                SELECT scope,task,invocation FROM (
-                    SELECT r.scope,r.task,r.invocation,
-                           row_number() OVER (PARTITION BY r.scope,r.task ORDER BY r.finished DESC,r.invocation) AS rank
-                    FROM check_receipts r
-                    JOIN work_checkpoints w ON w.scope=r.scope AND w.task=r.task AND w.status='open'
-                ) WHERE rank>?
-            )
-        """, (OPEN_RECEIPT_LIMIT,))
+            """, (RECEIPT_LIMIT,))
+            cx.execute("""
+                DELETE FROM check_receipts WHERE (scope,task,invocation) IN (
+                    SELECT scope,task,invocation FROM (
+                        SELECT r.scope,r.task,r.invocation,
+                               row_number() OVER (PARTITION BY r.scope,r.task ORDER BY r.finished DESC,r.invocation) AS rank
+                        FROM check_receipts r
+                        JOIN work_checkpoints w ON w.scope=r.scope AND w.task=r.task AND w.status='open'
+                    ) WHERE rank>?
+                )
+            """, (OPEN_RECEIPT_LIMIT,))
+            if cx.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='verification_history'"
+            ).fetchone():
+                checkpoint_rev_id = None
+                if name:
+                    cp_row = cx.execute(
+                        "SELECT session_id FROM work_checkpoints WHERE scope=? AND task=?",
+                        (scope, name),
+                    ).fetchone()
+                    if not owner_session and cp_row and cp_row["session_id"]:
+                        owner_session = cp_row["session_id"]
+                    rev_row = cx.execute(
+                        "SELECT id, session_id FROM checkpoint_revisions WHERE scope=? AND task=? "
+                        "ORDER BY revision DESC LIMIT 1",
+                        (scope, name),
+                    ).fetchone()
+                    if rev_row:
+                        checkpoint_rev_id = rev_row["id"]
+                        if not owner_session and rev_row["session_id"]:
+                            owner_session = rev_row["session_id"]
+                owner_fk = owner_session or None
+                if owner_fk:
+                    ensurer = getattr(db, "ensure_session_row", None)
+                    if ensurer is not None:
+                        ensurer(
+                            cx, owner_fk, project=Path(root).name,
+                            branch=db.branch(root), scope=scope,
+                            worktree=str(Path(root).resolve()), started_at=finished,
+                        )
+                cx.execute("""
+                    INSERT INTO verification_history(
+                        scope, task, invocation, session_id, checkpoint_revision_id,
+                        kind, label, result, snapshot, exit_code, reason, finished
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                """, (scope, name, key, owner_fk, checkpoint_rev_id,
+                      kind, label, result, snapshot, code, reason, finished))
+        if owner_session:
+            try:
+                from . import capture
+            except ImportError:
+                capture = None
+            if capture is not None:
+                try:
+                    summary = f"{kind} ({label}): {result} (exit {code})"
+                    if reason:
+                        summary += f" - {reason}"
+                    dedup_key = capture.compute_dedup_key(
+                        owner_session, "verification",
+                        turn_id=f"{name}:{key[:12]}:{int(finished * 1000)}",
+                        summary=summary,
+                    )
+                    capture.record_event(
+                        cx, root, owner_session, "verification",
+                        summary=summary,
+                        payload={
+                            "kind": kind,
+                            "label": label,
+                            "result": result,
+                            "exit_code": code,
+                            "receipt_id": key[:12],
+                            "task": name,
+                            "reason": reason,
+                        },
+                        task=name,
+                        branch=db.branch(root),
+                        scope=scope,
+                        dedup_key=dedup_key,
+                        timestamp=finished,
+                        durable=True,
+                    )
+                except Exception as exc:
+                    recorder = getattr(capture, "record_capture_failure", None)
+                    if recorder is not None:
+                        recorder(cx, root, owner_session, "verification", exc)
     if stdout_open:
         try:
             print("\n" + MARKER + result, flush=True)

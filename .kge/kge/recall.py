@@ -5,12 +5,13 @@ from functools import lru_cache
 from hashlib import sha1
 import json
 import math
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
+import sqlite3
 import stat
 import time
 
-from . import db, graph, labels, packer, yaml_store
+from . import db, graph, labels, packer, verifier, yaml_store
 from .db import is_secret_path
 
 DEFAULT_BUDGET = 240
@@ -42,6 +43,10 @@ CONCEPTS = {
 }
 
 
+_SUPERSEDED_STATUSES = frozenset({"superseded", "archived", "deprecated", "replaced", "obsolete"})
+_SUPERSEDED_TEXT = re.compile(r"(?i)\bsuperseded\s+by\b|\bstatus\s*:\s*superseded\b|\[superseded\]")
+
+
 def normalize(text):
     return " ".join(TOKEN.findall(text.casefold()))
 
@@ -69,7 +74,7 @@ def file_path(root, where):
     return None
 
 
-def file_snapshot(root, where, *, lines_needed=False):
+def file_snapshot(root, where, *, lines_needed=False, expected_hash=None):
     path = file_path(root, where)
     if path is None:
         return "", []
@@ -86,7 +91,9 @@ def file_snapshot(root, where, *, lines_needed=False):
                         lines_needed = False
     except OSError:
         return "", []
-    return digest.hexdigest()[:8], graph.normalized_lines(contents)
+    live_hash = digest.hexdigest()[:8]
+    lines = graph.normalized_lines(contents) if live_hash != expected_hash else []
+    return live_hash, lines
 
 
 def file_hash(root, where):
@@ -237,6 +244,22 @@ _PATH_STOP = frozenset({
 })
 
 
+@lru_cache(maxsize=4096)
+def _document_terms(key, aliases, texts, use_concepts):
+    """Reuse term weights for unchanged notes across recall queries."""
+    weighted = Counter()
+    key_terms = _saved_term_tuple(key, use_concepts)
+    alias_terms = _saved_term_tuple(aliases, use_concepts)
+    for term in key_terms:
+        weighted[term] += 3
+    for term in alias_terms:
+        weighted[term] += 2
+    for text in texts:
+        if text:
+            weighted.update(_saved_term_tuple(text, use_concepts))
+    return weighted, sum(weighted.values()), frozenset(weighted), frozenset((*key_terms, *alias_terms))
+
+
 def _bm25_rank(memory, prompt, *, exclude=(), use_concepts=True, allow_single_ka=True):
     keywords, aliases = memory["keywords"], memory["aliases"]
     query_terms = _terms(prompt, use_concepts=use_concepts)
@@ -259,38 +282,20 @@ def _bm25_rank(memory, prompt, *, exclude=(), use_concepts=True, allow_single_ka
     for key, node in keywords.items():
         if key in exclude:
             continue
-        weighted = Counter()
-        ka_terms: set[str] = set()
-        # Keep hyphenated key intact so IDENTIFIER tokens match alongside split words.
-        for term in _saved_term_tuple(key, use_concepts):
-            weighted[term] += 3
-            ka_terms.add(term)
-        alias_list = alias_lookup.get(key, ())
-        if alias_list:
-            alias_text = " ".join(alias_list)
-            for term in _saved_term_tuple(alias_text, use_concepts):
-                weighted[term] += 2
-                ka_terms.add(term)
-        domain_labels = [tag for tag in node.get("labels", ()) if tag not in _META_LABELS]
-        for weight, text in (
-            (1, " ".join(domain_labels)),
-            (1, node.get("where", "")),
-            (1, node.get("ok", "")),
-            (1, node.get("fail", "")),
-        ):
-            if text:
-                for term in _saved_term_tuple(text, use_concepts):
-                    weighted[term] += weight
-        for older in node.get("history", ()):
-            for field in ("ok", "fail"):
-                if older.get(field):
-                    for term in _saved_term_tuple(older[field], use_concepts):
-                        weighted[term] += 1
+        texts = (
+            " ".join(tag for tag in node.get("labels", ()) if tag not in _META_LABELS),
+            node.get("where", ""),
+            node.get("ok", ""),
+            node.get("fail", ""),
+            *(old[field] for old in node.get("history", ()) for field in ("ok", "fail") if old.get(field)),
+        )
+        weighted, doc_len, keys_set, ka_terms = _document_terms(
+            key, " ".join(alias_lookup.get(key, ())), texts, use_concepts,
+        )
         if not weighted:
             continue
         docs[key] = weighted
-        doc_lens[key] = sum(weighted.values())
-        keys_set = set(weighted)
+        doc_lens[key] = doc_len
         doc_sets[key] = keys_set
         key_alias_sets[key] = ka_terms
         for term in keys_set & query_terms:
@@ -388,7 +393,7 @@ def _match(memory, prompt, *, semantic_hits=None):
     return seeds, tier0
 
 
-def _traverse(keywords, seeds, *, max_results=MAX_RESULTS):
+def _traverse(keywords, seeds, *, max_results=MAX_RESULTS, superseded=()):
     found = dict.fromkeys(seeds)
     queue = deque((key, 0) for key in seeds)
     while queue and len(found) < max_results:
@@ -397,7 +402,7 @@ def _traverse(keywords, seeds, *, max_results=MAX_RESULTS):
             continue
         for destinations in keywords[key].get("links", {}).values():
             for target in destinations:
-                if target not in keywords or target in found:
+                if target not in keywords or target in found or target in superseded:
                     continue
                 found[target] = None
                 queue.append((target, depth + 1))
@@ -414,12 +419,15 @@ def anchor_status(node, root, *, hashes=None, anchored_files=None):
             entry[status] = True
     if not where or not node.get("hash"):
         return entry
-    hashes = {} if hashes is None else hashes
+    single_anchor = hashes is None
+    hashes = {} if single_anchor else hashes
     filename = db.file_part(where)
     window = node.get("window_hash", "")
     if filename not in hashes:
         need_lines = bool(window) or (anchored_files is not None and filename in anchored_files)
-        hashes[filename] = file_snapshot(root, where, lines_needed=need_lines)
+        hashes[filename] = file_snapshot(
+            root, where, lines_needed=need_lines, expected_hash=node["hash"] if single_anchor else None,
+        )
     digest, lines = hashes[filename]
     if digest == node["hash"]:
         return entry
@@ -458,6 +466,158 @@ def _filter_memory(memory, required_labels, *, match_all=False):
     return {"keywords": kept, "aliases": aliases, "sessions": memory.get("sessions", {})}
 
 
+def _open_readonly_db(root):
+    try:
+        kge_dir = Path(root) / ".kge"
+        if kge_dir.is_symlink():
+            return None
+        db_path = kge_dir / "memory.sqlite"
+        if not db_path.is_file() or db_path.is_symlink():
+            return None
+        cx = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True, timeout=1)
+        cx.row_factory = sqlite3.Row
+        return cx
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+
+
+def _superseded_info(keywords):
+    """Return {key: superseded_by_str} for explicitly superseded keywords."""
+    superseded = {}
+    for key, node in keywords.items():
+        if not isinstance(node, dict):
+            continue
+        target = node.get("superseded_by")
+        if target:
+            superseded[key] = str(target)
+            continue
+        if node.get("superseded") is True or node.get("archived") is True:
+            superseded[key] = ""
+            continue
+        status = str(node.get("status", "")).casefold()
+        if status in _SUPERSEDED_STATUSES:
+            superseded[key] = ""
+            continue
+        for field in ("ok", "fail"):
+            text = str(node.get(field, ""))
+            if text and _SUPERSEDED_TEXT.search(text):
+                superseded[key] = ""
+                break
+        # Back-reference: if this node explicitly supersedes/replaces another key.
+        for rel_field in ("supersedes", "replaces"):
+            ref = node.get(rel_field)
+            refs = [ref] if isinstance(ref, str) else ref if isinstance(ref, list) else ()
+            for old_key in refs:
+                if isinstance(old_key, str) and old_key in keywords and old_key != key:
+                    superseded.setdefault(old_key, key)
+    return superseded
+
+
+def _superseded_from_revisions(cx, candidate_keys):
+    sup = {}
+    keys = list(dict.fromkeys(candidate_keys))
+    if cx is None or not keys:
+        return sup
+    try:
+        if not cx.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_revisions'"
+        ).fetchone():
+            return sup
+        placeholders = ",".join("?" for _ in keys)
+        rows = cx.execute(
+            f"SELECT keyword, change_type, new_json FROM memory_revisions "
+            f"WHERE keyword IN ({placeholders}) ORDER BY id DESC",
+            tuple(keys),
+        ).fetchall()
+        seen = set()
+        for row in rows:
+            kw = row["keyword"]
+            if kw in seen:
+                continue
+            seen.add(kw)
+            if row["change_type"] == "delete":
+                sup[kw] = ""
+                continue
+            new_raw = row["new_json"]
+            if new_raw:
+                try:
+                    new_obj = json.loads(new_raw)
+                except (TypeError, json.JSONDecodeError):
+                    new_obj = None
+                if isinstance(new_obj, dict):
+                    if new_obj.get("superseded_by"):
+                        sup[kw] = str(new_obj["superseded_by"])
+                    elif new_obj.get("superseded") is True or str(
+                        new_obj.get("status", "")
+                    ).casefold() in _SUPERSEDED_STATUSES:
+                        sup[kw] = ""
+    except sqlite3.Error:
+        pass
+    return sup
+
+
+def _format_session_pointer(item):
+    if isinstance(item, str):
+        target = packer.safe_field(item)[:128]
+        if not target:
+            return None
+        tool = "kge_session_expand" if target.startswith("evt_") else "kge_session_get"
+        return {"id": target, "expand": tool}
+    if not isinstance(item, dict):
+        return None
+    entry = {}
+    sid = item.get("session_id") or item.get("session") or ""
+    eid = item.get("event_id") or item.get("event") or ""
+    if sid:
+        cleaned_sid = packer.safe_field(str(sid))[:128]
+        if cleaned_sid:
+            entry["session"] = cleaned_sid
+    if eid:
+        cleaned_eid = packer.safe_field(str(eid))[:128]
+        if cleaned_eid:
+            entry["event"] = cleaned_eid
+    if not entry:
+        raw_id = item.get("id") or ""
+        if not raw_id:
+            return None
+        cleaned_id = packer.safe_field(str(raw_id))[:128]
+        if not cleaned_id:
+            return None
+        entry["id"] = cleaned_id
+    status = item.get("status")
+    if status:
+        cleaned_status = packer.safe_field(str(status))[:24]
+        if cleaned_status:
+            entry["status"] = cleaned_status
+    summary = item.get("summary") or item.get("goal") or item.get("summary_text") or ""
+    if summary:
+        cleaned_summary = packer.safe_field(str(summary))
+        if len(cleaned_summary) > 80:
+            cleaned_summary = cleaned_summary[:77].rstrip() + "..."
+        if cleaned_summary:
+            entry["summary"] = cleaned_summary
+    entry["expand"] = "kge_session_expand" if "event" in entry else "kge_session_get"
+    return entry
+
+
+def _check_stale_deps(root, *, cx=None):
+    owned = False
+    if cx is None:
+        cx = _open_readonly_db(root)
+        owned = cx is not None
+    if cx is None:
+        return False
+    try:
+        if cx.execute("SELECT 1 FROM check_receipts LIMIT 1").fetchone() is None:
+            return False
+        return bool(verifier.stale_check_info(cx, root, timeout=0.3)["check_stale"])
+    except Exception:
+        return False
+    finally:
+        if owned:
+            cx.close()
+
+
 def recall(
     memory,
     prompt,
@@ -468,6 +628,8 @@ def recall(
     semantic_hits=None,
     label_filter=None,
     match_all=False,
+    session_pointers=None,
+    include_history=False,
 ):
     if not isinstance(prompt, str):
         raise ValueError("Expected a text prompt")
@@ -497,8 +659,19 @@ def recall(
         )
         seeds, tier0 = _match(filtered_memory, cleaned_prompt, semantic_hits=filtered_semantic)
 
+    superseded = _superseded_info(keywords)
+    with_db = _open_readonly_db(root) if seeds else None
+    try:
+        if with_db is not None:
+            superseded.update(_superseded_from_revisions(with_db, seeds))
+        stale_deps = bool(seeds) and _check_stale_deps(root, cx=with_db)
+    finally:
+        if with_db is not None:
+            with_db.close()
+    explicit = set(tier0)
+    seeds = [key for key in seeds if key not in superseded or key in explicit]
     cap = max(MAX_RESULTS, min(len(tier0), MAX_EXPLICIT_RESULTS))
-    found = _traverse(keywords, seeds, max_results=cap)
+    found = _traverse(keywords, seeds, max_results=cap, superseded=superseded)
     if pins:
         pin_entries = {}
         for key, node in pins.items():
@@ -514,7 +687,7 @@ def recall(
             merged = (*seeds[:yaml_keep], *pin_keys[:pin_keep], *found, *pin_keys[pin_keep:])
             found = tuple(dict.fromkeys(merged))[:cap]
             keywords = keywords | pin_entries
-    if not found:
+    if not found and not session_pointers:
         return empty
 
     packet = {"keywords": {}}
@@ -543,6 +716,12 @@ def recall(
         for key in keys:
             notes, scores, node = selected[key]
             entry = anchor_status(node, root, hashes=hashes, anchored_files=anchored_files)
+            if node.get("archived"):
+                entry["archived"] = True
+            if key in superseded:
+                entry["superseded"] = True
+                if superseded[key]:
+                    entry["superseded_by"] = packer.safe_field(superseded[key])
             excerpts = {field: packer.safe_field(max(value.splitlines(), key=lambda line: _note_score(words, line, use_concepts=use_concepts)))
                         for field, value in notes.items() if value}
             cleaned_notes = {field: packer.safe_field(value) for field, value in notes.items() if value}
@@ -699,6 +878,16 @@ def recall(
             entry[field] = value
             if not fits():
                 del entry[field]
+    if packet.get("keywords") and stale_deps:
+        packet["check_stale"] = True
+        packet["warning"] = "check:stale-deps; rerun checks"
+        if not fits():
+            packet["warning"] = "stale-deps"
+            if not fits():
+                del packet["warning"]
+                if not fits():
+                    del packet["check_stale"]
+
     for key, entry in packet["keywords"].items():
         for sid in keywords[key].get("sessions", ()):
             delta = sessions.get(sid, {}).get("delta")
@@ -721,4 +910,31 @@ def recall(
                 if not pointers_list:
                     del entry["sessions"]
                 break
-    return yaml_store.dump(packet, compact=True) if packet["keywords"] else empty
+    pointers_source = session_pointers
+    if pointers_source is None and include_history and packet.get("sessions"):
+        pointers_source = list(packet["sessions"])
+    if pointers_source:
+        for item in pointers_source:
+            pointer = _format_session_pointer(item)
+            if not pointer:
+                continue
+            history = packet.setdefault("history", [])
+            history.append(pointer)
+            if not fits():
+                history.pop()
+                # Retry without summary if the compact reference alone fits.
+                if "summary" in pointer:
+                    slim = {k: v for k, v in pointer.items() if k != "summary"}
+                    history.append(slim)
+                    if not fits():
+                        history.pop()
+                if not history:
+                    del packet["history"]
+                break
+
+    has_content = bool(packet.get("keywords") or packet.get("history"))
+    if not has_content:
+        return empty
+    if "keywords" in packet and not packet["keywords"]:
+        del packet["keywords"]
+    return yaml_store.dump(packet, compact=True)

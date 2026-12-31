@@ -12,7 +12,7 @@ if _source_script:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "kge"
 
-from . import __version__, db, graph, packer, project, verifier
+from . import __version__, db, graph, packer, verifier
 
 YAML_TOOLS = (
     "kge_recall", "kge_get", "kge_save", "kge_label", "kge_labels",
@@ -93,6 +93,44 @@ TOOLS = {
     "kge_check_status": ("Find the verification receipt for an exact check without running it.",
                          {"argv": {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 128},
                           "task": TEXT, "cwd": TEXT}, ("argv",)),
+    "kge_sessions": ("List and filter persistent coding sessions.",
+                     {"status": {"enum": list(db.SESSION_STATUSES)}, "agent": TEXT, "branch": TEXT,
+                      "label": TEXT, "keyword": TEXT, "since": TEXT, "until": TEXT,
+                      "incomplete_only": {"type": "boolean"},
+                      "limit": {"type": "integer", "minimum": 1, "maximum": db.HISTORY_SESSION_LIST_LIMIT},
+                      "offset": {"type": "integer", "minimum": 0}}, ()),
+    "kge_session_search": ("Search persistent sessions and events using exact, FTS5, and fallback matching.",
+                           {"query": TEXT, "since": TEXT, "until": TEXT, "agent": TEXT, "branch": TEXT,
+                            "file": TEXT, "keyword": TEXT, "label": TEXT,
+                            "status": {"enum": list(db.SESSION_STATUSES)}, "event_type": TEXT,
+                            "limit": {"type": "integer", "minimum": 1, "maximum": db.HISTORY_SESSION_LIST_LIMIT},
+                            "offset": {"type": "integer", "minimum": 0},
+                            "max_tokens": {"type": "integer", "minimum": 1, "maximum": 4096}}, ()),
+    "kge_session_get": ("Fetch a persistent session record with recent events, checkpoints, and verifications.",
+                        {"session_id": TEXT, "include_events": {"type": "boolean"},
+                         "event_limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                         "include_checkpoints": {"type": "boolean"},
+                         "include_verifications": {"type": "boolean"}}, ("session_id",)),
+    "kge_session_resume": ("Resume a session or checkpoint with optional compact handoff YAML.",
+                           {"task": TEXT, "session_id": TEXT, "handoff": {"type": "boolean"},
+                            "max_tokens": {"type": "integer", "minimum": 1, "maximum": 4096},
+                            "revision": {"type": "integer", "minimum": 1}}, ()),
+    "kge_session_expand": ("Expand a session_id or event_id into scrubbed structured records with pagination.",
+                           {"target_id": TEXT, "event_type": TEXT,
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                            "offset": {"type": "integer", "minimum": 0},
+                            "max_tokens": {"type": "integer", "minimum": 1, "maximum": 4096}}, ("target_id",)),
+    "kge_session_timeline": ("Return a chronological timeline across events, checkpoints, and verifications.",
+                             {"session_id": TEXT, "branch": TEXT, "agent": TEXT, "task": TEXT,
+                              "file": TEXT, "since": TEXT, "until": TEXT, "event_type": TEXT,
+                              "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                              "offset": {"type": "integer", "minimum": 0}}, ()),
+    "kge_memory_history": ("Show immutable revision history for a memory keyword.",
+                           {"keyword": TEXT, "store": {"enum": list(db.MEMORY_REVISION_STORES)},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                            "offset": {"type": "integer", "minimum": 0}}, ("keyword",)),
+    "kge_memory_health": ("Run read-only diagnostics on SQLite integrity, history counts, backups, and permissions.",
+                          {}, ()),
 }
 
 
@@ -164,6 +202,121 @@ def call_tool(cx, root, name, args):
         from . import source_graph
 
         return source_graph.query(cx, scope, **args)
+    if name == "kge_sessions":
+        from . import sessions
+
+        return sessions.list_sessions(cx, **args)
+    if name == "kge_session_search":
+        from . import search
+
+        return search.search_sessions(cx, **args)
+    if name == "kge_session_get":
+        from . import sessions
+
+        return sessions.get_session(cx, Path(root).resolve(), **args)
+    if name == "kge_session_expand":
+        from . import sessions
+
+        return sessions.expand_session(cx, Path(root).resolve(), **args)
+    if name == "kge_session_timeline":
+        from . import search
+
+        return search.session_timeline(cx, **args)
+    if name == "kge_memory_history":
+        from . import search
+
+        return search.memory_history(cx, **args)
+    if name == "kge_memory_health":
+        from . import search
+
+        return search.memory_health(cx, Path(root).resolve())
+    if name == "kge_session_resume":
+        from . import sessions, work
+
+        root_path = Path(root).resolve()
+        task = args.get("task") or None
+        session_id = args.get("session_id") or None
+        want_handoff = bool(args.get("handoff", False))
+        max_tokens = args.get("max_tokens", 280)
+        revision = args.get("revision")
+        if task is None and session_id is None:
+            candidates = work.list_open_sessions(cx, root_path)
+            if not candidates:
+                return {"status": "none", "candidates": []}
+            if len(candidates) > 1:
+                return {
+                    "status": "multiple",
+                    "candidates": candidates,
+                    "message": "Multiple unfinished sessions found; pass an ID to resume.",
+                }
+            item = candidates[0]
+            if item.get("kind") == "checkpoint" and item.get("task"):
+                res = work.resume(
+                    cx, root_path, item["task"], session_id=item.get("session_id") or None,
+                    revision=revision, handoff=want_handoff, max_tokens=max_tokens,
+                )
+                if not want_handoff and "handoff_yaml" not in res:
+                    pkt = work.handoff(
+                        cx, root_path, item["task"], session_id=item.get("session_id") or None,
+                        max_tokens=max_tokens, revision=revision,
+                    )
+                    if "handoff_yaml" in pkt:
+                        res["handoff_yaml"] = pkt["handoff_yaml"]
+                return res
+            sid = item["session_id"]
+            if want_handoff:
+                return work.handoff(cx, root_path, session_id=sid, max_tokens=max_tokens, revision=revision)
+            sess = sessions.get_session(cx, root_path, sid)
+            pkt = work.handoff(cx, root_path, session_id=sid, max_tokens=max_tokens, revision=revision)
+            if pkt.get("session") == sid and "handoff_yaml" in pkt:
+                sess["handoff_yaml"] = pkt["handoff_yaml"]
+            return sess
+        if task is not None:
+            try:
+                res = work.resume(
+                    cx, root_path, task, session_id=session_id,
+                    revision=revision, handoff=want_handoff, max_tokens=max_tokens,
+                )
+            except ValueError:
+                if session_id is not None:
+                    raise
+                sess = sessions.get_session(cx, root_path, task)
+                if sess.get("status") == "found":
+                    return sess
+                raise
+            if res.get("status") != "missing":
+                if not want_handoff and "handoff_yaml" not in res:
+                    pkt = work.handoff(
+                        cx, root_path, task, session_id=session_id,
+                        max_tokens=max_tokens, revision=revision,
+                    )
+                    if "handoff_yaml" in pkt:
+                        res["handoff_yaml"] = pkt["handoff_yaml"]
+                return res
+            if session_id is None:
+                sess = sessions.get_session(cx, root_path, task)
+                if sess.get("status") == "found":
+                    if want_handoff:
+                        pkt = work.handoff(cx, root_path, session_id=task, max_tokens=max_tokens, revision=revision)
+                        if pkt.get("session") == task and pkt.get("status") != "missing":
+                            return pkt
+                    return sess
+            return res
+        if want_handoff:
+            pkt = work.handoff(cx, root_path, session_id=session_id, max_tokens=max_tokens, revision=revision)
+            if pkt.get("session") == session_id and pkt.get("status") != "missing":
+                return pkt
+        sess = sessions.get_session(cx, root_path, session_id)
+        if sess.get("status") == "found":
+            if not want_handoff:
+                pkt = work.handoff(cx, root_path, session_id=session_id, max_tokens=max_tokens, revision=revision)
+                if pkt.get("session") == session_id and "handoff_yaml" in pkt:
+                    sess["handoff_yaml"] = pkt["handoff_yaml"]
+            return sess
+        return work.resume(
+            cx, root_path, session_id=session_id,
+            revision=revision, handoff=want_handoff, max_tokens=max_tokens,
+        )
     if name == "kge_expand":
         node = graph.expand(cx, root, args["slug"], scope)
         if "max_tokens" in args:
@@ -180,6 +333,11 @@ def call_tool(cx, root, name, args):
         result["coupled"] = tuple(packer.safe_path(path) for path in node.coupled)
         if node.stale:
             result["warning"] = graph.STALE
+        else:
+            check_info = verifier.stale_check_info(cx, root)
+            if check_info.get("check_stale"):
+                result["check_stale"] = True
+                result["warning"] = check_info["warning"]
         return result
     if name == "kge_expand_many":
         slugs = args["slugs"]
@@ -193,6 +351,60 @@ def call_tool(cx, root, name, args):
         with db.write(cx):
             cx.executemany("UPDATE nodes SET recall_hits=recall_hits+1 WHERE slug=?", ((slug,) for slug in recalled))
         return payload
+    if name == "kge_session_close":
+        session_id = args["session_id"]
+        anchors = args["anchors"]
+        if not isinstance(session_id, str) or not 1 <= len(session_id) <= 128:
+            raise ValueError("Invalid session ID")
+        if not isinstance(anchors, list) or len(anchors) > 8:
+            raise ValueError("Expected up to eight keyword anchors")
+        anchors = list(dict.fromkeys(db.slug_id(anchor) for anchor in anchors))
+        delta = db.clean_text(args["delta"], 240)
+        session_scope = scope or "*"
+        root_path = Path(root).resolve()
+        with db.write(cx):
+            previous = cx.execute("SELECT anchors,delta,scope FROM sessions WHERE session_id=?",
+                                  (session_id,)).fetchone()
+            unchanged = bool(previous and (previous["anchors"], previous["delta"], previous["scope"] or "*") == (
+                " ".join(anchors), delta, session_scope
+            ))
+            if unchanged:
+                turn = db.get_meta(cx, "turn", 0)
+            else:
+                verifier.save_session(cx, session_id, anchors, delta, session_scope)
+                turn = verifier.decay(cx, anchors, scope)
+        from . import capture, sessions
+
+        scrubbed_delta, _ = capture.scrub_text(delta, capture.MAX_EVENT_SUMMARY)
+        related_files = []
+        if anchors:
+            marks = ",".join("?" for _ in anchors)
+            for row in cx.execute(f"SELECT where_ref FROM nodes WHERE slug IN ({marks})", anchors):
+                ref = row["where_ref"]
+                if ref:
+                    base_path = ref.split(":", 1)[0]
+                    if base_path and not capture.is_sensitive_file(base_path):
+                        related_files.append(ref)
+        related_files = list(dict.fromkeys(related_files))
+        capture.record_event(
+            cx, root_path, session_id, "session_stop",
+            summary=scrubbed_delta,
+            payload={"anchors": anchors, "turn_count": turn, "scope": session_scope},
+            related_files=related_files,
+            keywords=anchors,
+            agent="",
+            branch=scope,
+            scope=session_scope,
+            durable=True,
+            auto_backup=False,
+        )
+        sessions.end_session(
+            cx, root_path, session_id,
+            status="completed",
+            summary=scrubbed_delta,
+            incomplete_flag=False,
+        )
+        return {"session_id": session_id, "turn": turn}
     with db.write(cx):
         if name == "kge_pin":
             slug = db.slug_id(args["slug"])
@@ -225,24 +437,7 @@ def call_tool(cx, root, name, args):
             return {"linked": True}
         if name == "kge_learn_alias":
             return {"phrase": db.learn_alias(cx, **args, scope=scope or "*")}
-        session_id = args["session_id"]
-        anchors = args["anchors"]
-        if not isinstance(session_id, str) or not 1 <= len(session_id) <= 128:
-            raise ValueError("Invalid session ID")
-        if not isinstance(anchors, list) or len(anchors) > 8:
-            raise ValueError("Expected up to eight keyword anchors")
-        anchors = list(dict.fromkeys(db.slug_id(anchor) for anchor in anchors))
-        delta = db.clean_text(args["delta"], 240)
-        session_scope = scope or "*"
-        previous = cx.execute("SELECT anchors,delta,scope FROM sessions WHERE session_id=?",
-                              (session_id,)).fetchone()
-        if previous and (previous["anchors"], previous["delta"], previous["scope"] or "*") == (
-            " ".join(anchors), delta, session_scope
-        ):
-            return {"session_id": session_id, "turn": db.get_meta(cx, "turn", 0)}
-        verifier.save_session(cx, session_id, anchors, delta, session_scope)
-        turn = verifier.decay(cx, anchors, scope)
-        return {"session_id": session_id, "turn": turn}
+        raise ValueError("Unknown tool")
 
 
 def rpc_error(request_id, code, message):
@@ -265,11 +460,8 @@ def dispatch(cx, root, request):
         return rpc_error(request_id, -32602, "Invalid params")
     if method == "initialize":
         version = params.get("protocolVersion")
-        result = {
-            "protocolVersion": version if version in VERSIONS else VERSIONS[0],
-            "capabilities": {"tools": {}, "resources": {}},
-            "serverInfo": {"name": "kge", "version": __version__},
-        }
+        result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
+                  "capabilities": {"tools": {}, "resources": {}}, "serverInfo": {"name": "kge", "version": __version__}}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
@@ -307,17 +499,27 @@ def dispatch(cx, root, request):
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
-def main(default_root=None):
-    import argparse
+def _default_root(cwd=None):
+    if _source_script and not db.is_installed_package():
+        return db.ROOT
+    from . import project
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=default_root)
-    args = parser.parse_args()
+    return project.git_root(cwd)
+
+
+def main():
+    root = None
+    if len(sys.argv) > 1:
+        import argparse
+
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--root", type=Path, default=None)
+        root = parser.parse_args().root
     try:
-        root = project.resolve(args.root)
+        root = root.resolve() if root is not None else _default_root()
     except (OSError, ValueError) as error:
-        parser.exit(1, f"KGE: {error}\n")
-    for line in sys.stdin.buffer:
+        sys.exit(f"KGE: {error}")
+    for line in sys.stdin:
         try:
             request = json.loads(line)
         except ValueError:
@@ -328,8 +530,8 @@ def main(default_root=None):
             except (OSError, sqlite3.Error):
                 response = rpc_error(request.get("id"), -32603, "KGE storage error")
         if response is not None:
-            print(json.dumps(response), flush=True)
+            print(json.dumps(response, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(db.ROOT if _source_script else None))
+    main()
