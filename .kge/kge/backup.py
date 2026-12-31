@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import time
 from urllib.parse import quote
+import zlib
 
 MANIFEST_NAME = "manifest.json"
 MANIFEST_VERSION = 1
@@ -52,6 +53,7 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 REASON_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_ARCHIVE_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_TOTAL_BYTES = MAX_ARCHIVE_MEMBER_BYTES * len(ALLOWED_SNAPSHOT_FILES) + 16 * 1024 * 1024
 MAX_LABEL_CHARS = 120
 COPY_CHUNK_BYTES = 64 * 1024
 WAL_WARN_BYTES = 16 * 1024 * 1024
@@ -790,6 +792,37 @@ def _validate_snapshot_dir(target_dir, *, kind, reported_path):
     }
 
 
+def _check_single_gzip_stream(raw_in, *, max_uncompressed_bytes=MAX_ARCHIVE_TOTAL_BYTES):
+    """Reject trailing bytes after gzip EOF, concatenated gzip members, or truncated streams."""
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    total_out = 0
+    raw_in.seek(0)
+    while True:
+        chunk = raw_in.read(COPY_CHUNK_BYTES)
+        if not chunk:
+            break
+        pending = chunk
+        while pending:
+            out = decomp.decompress(pending, COPY_CHUNK_BYTES)
+            total_out += len(out)
+            if total_out > max_uncompressed_bytes:
+                return "Invalid backup archive: expanded past total size limit"
+            if decomp.eof:
+                if decomp.unused_data or raw_in.read(1):
+                    return "Invalid backup archive: trailing bytes after gzip EOF"
+                return None
+            pending = decomp.unconsumed_tail
+    tail = decomp.flush(COPY_CHUNK_BYTES)
+    total_out += len(tail)
+    if total_out > max_uncompressed_bytes:
+        return "Invalid backup archive: expanded past total size limit"
+    if not decomp.eof:
+        return "Invalid backup archive: truncated or invalid gzip stream"
+    if decomp.unused_data:
+        return "Invalid backup archive: trailing bytes after gzip EOF"
+    return None
+
+
 def _safe_extract_archive(archive_path, dest_dir):
     errors = []
     seen = set()
@@ -799,6 +832,10 @@ def _safe_extract_archive(archive_path, dest_dir):
         return [f"Cannot open backup archive: {error}"]
     try:
         with os.fdopen(fd, "rb") as raw_in:
+            stream_error = _check_single_gzip_stream(raw_in)
+            if stream_error:
+                return [stream_error]
+            raw_in.seek(0)
             with tarfile.open(fileobj=raw_in, mode="r:gz") as tf:
                 for member in tf.getmembers():
                     name = member.name
@@ -842,7 +879,7 @@ def _safe_extract_archive(archive_path, dest_dir):
                             target.write(chunk)
                         target.flush()
                     _secure_file(out_path)
-    except (tarfile.TarError, OSError, EOFError, ValueError) as error:
+    except (tarfile.TarError, OSError, EOFError, ValueError, zlib.error) as error:
         errors.append(f"Invalid backup archive: {error}")
     return errors
 
@@ -1467,9 +1504,17 @@ def doctor(root, cx=None):
     if not qc_ok:
         recommendations.append("SQLite quick_check failed; restore from a validated backup or inspect memory.sqlite.")
         db_issue_noted = True
-    if db_exists and isinstance(schema_version, int) and schema_version < 7:
+    try:
+        from . import db as _db  # type: ignore[attr-defined]
+
+        expected_schema = int(_db.SCHEMA_VERSION)
+    except Exception:
+        expected_schema = 8
+    if db_exists and isinstance(schema_version, int) and schema_version < expected_schema:
         db_ok = False
-        recommendations.append("Upgrade schema to v7 and import legacy records with 'kge migrate-legacy'.")
+        recommendations.append(
+            f"Upgrade schema to v{expected_schema} and import legacy records with 'kge migrate-legacy'."
+        )
         db_issue_noted = True
     elif legacy["pending"]:
         recommendations.append("Legacy history/YAML data detected; run 'kge migrate-legacy' to import.")

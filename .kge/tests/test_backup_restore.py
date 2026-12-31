@@ -159,6 +159,29 @@ class BackupRestoreTests(unittest.TestCase):
         _repack_tar(snap_dir, a2, traversal=True)
         cases["traversal_archive"] = a2
 
+        # 7. Trailing bytes / concatenated gzip member / truncated .kge archive
+        import gzip
+
+        clean_archive = Path(self.tmpdir.name) / "clean.kge"
+        _repack_tar(snap_dir, clean_archive)
+        clean_bytes = clean_archive.read_bytes()
+
+        a3 = Path(self.tmpdir.name) / "trailing_garbage.kge"
+        a3.write_bytes(clean_bytes + b"trailing-garbage")
+        cases["trailing_garbage_archive"] = a3
+
+        a4 = Path(self.tmpdir.name) / "trailing_null.kge"
+        a4.write_bytes(clean_bytes + b"\x00")
+        cases["trailing_null_archive"] = a4
+
+        a5 = Path(self.tmpdir.name) / "concat_gzip.kge"
+        a5.write_bytes(clean_bytes + gzip.compress(b"sneaky-second-stream"))
+        cases["concat_gzip_archive"] = a5
+
+        a6 = Path(self.tmpdir.name) / "truncated.kge"
+        a6.write_bytes(clean_bytes[:-8])
+        cases["truncated_archive"] = a6
+
         for name, target in cases.items():
             with self.subTest(case=name):
                 val = backup.validate_backup(target)
