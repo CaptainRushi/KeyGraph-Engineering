@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 495" width="1000" height="495" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif">
+<title id="title">Which settings scored highest?</title>
+<desc id="desc">The report gives short keywords and FastEmbed a composite score of 80.3 out of 100. The weights reflect the author’s priorities.</desc>
+<rect x="0" y="0" width="1000" height="495" rx="14" fill="#f7fafc"/>
+<text x="30" y="42" font-size="26" font-weight="700" text-anchor="start" fill="#142d43">Which settings scored highest?</text>
+<text x="970" y="40" font-size="15" font-weight="700" text-anchor="end" fill="#435e71">TRACTIONDIFF   /   KGE 2.2.0</text>
+<text x="30" y="75" font-size="18" font-weight="400" text-anchor="start" fill="#435e71">The index weights recall, warning retention, clean negatives and estimated token use.</text>
+<text x="30" y="117" font-size="16" font-weight="700" text-anchor="start" fill="#435e71">Method</text>
+<text x="352" y="117" font-size="16" font-weight="700" text-anchor="end" fill="#435e71">Budget</text>
+<text x="400" y="117" font-size="16" font-weight="700" text-anchor="start" fill="#435e71">Agent Memory Quality Index</text>
+<text x="967" y="117" font-size="16" font-weight="700" text-anchor="end" fill="#435e71">Score / 100</text>
+<line x1="30" y1="129" x2="970" y2="129" stroke="#dce6eb" stroke-width="1"/>
+<text x="30" y="160" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Short keys + FastEmbed</text>
+<text x="352" y="160" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">600</text>
+<rect x="400" y="148" width="470" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="400" y="148" width="377.4" height="14" rx="4" fill="#007666"/>
+<text x="967" y="160" font-size="19" font-weight="700" text-anchor="end" fill="#007666">80.3</text>
+<text x="30" y="198" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Long keys + FastEmbed</text>
+<text x="352" y="198" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">600</text>
+<rect x="400" y="186" width="470" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="400" y="186" width="374.1" height="14" rx="4" fill="#345ca1"/>
+<text x="967" y="198" font-size="19" font-weight="700" text-anchor="end" fill="#345ca1">79.6</text>
+<text x="30" y="236" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Short keys + FastEmbed</text>
+<text x="352" y="236" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">240</text>
+<rect x="400" y="224" width="470" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="400" y="224" width="372.2" height="14" rx="4" fill="#007666"/>
+<text x="967" y="236" font-size="19" font-weight="700" text-anchor="end" fill="#007666">79.2</text>
+<text x="30" y="274" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Long keys + FastEmbed</text>
+<text x="352" y="274" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">240</text>
+<rect x="400" y="262" width="470" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="400" y="262" width="365.2" height="14" rx="4" fill="#345ca1"/>
+<text x="967" y="274" font-size="19" font-weight="700" text-anchor="end" fill="#345ca1">77.7</text>
+<text x="30" y="312" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Core BM25</text>
+<text x="352" y="312" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">600</text>
+<rect x="400" y="300" width="470" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="400" y="300" width="361.4" height="14" rx="4" fill="#345ca1"/>
+<text x="967" y="312" font-size="19" font-weight="700" text-anchor="end" fill="#345ca1">76.9</text>
+<text x="30" y="350" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Core BM25</text>
+<text x="352" y="350" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">240</text>
+<rect x="400" y="338" width="470" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="400" y="338" width="353.0" height="14" rx="4" fill="#345ca1"/>
+<text x="967" y="350" font-size="19" font-weight="700" text-anchor="end" fill="#345ca1">75.1</text>
+<text x="30" y="388" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Full documents</text>
+<text x="352" y="388" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">—</text>
+<rect x="400" y="376" width="470" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="400" y="376" width="299.4" height="14" rx="4" fill="#64798c"/>
+<text x="967" y="388" font-size="19" font-weight="700" text-anchor="end" fill="#64798c">63.7</text>
+<text x="30" y="426" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">Naive ripgrep</text>
+<text x="352" y="426" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">—</text>
+<rect x="400" y="414" width="470" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="400" y="414" width="96.8" height="14" rx="4" fill="#64798c"/>
+<text x="967" y="426" font-size="19" font-weight="700" text-anchor="end" fill="#64798c">20.6</text>
+<text x="30" y="464" font-size="18" font-weight="400" text-anchor="start" fill="#142d43">No memory</text>
+<text x="352" y="464" font-size="18" font-weight="400" text-anchor="end" fill="#142d43">—</text>
+<rect x="400" y="452" width="470" height="14" rx="4" fill="#e0e8ef"/>
+<rect x="400" y="452" width="94.0" height="14" rx="4" fill="#64798c"/>
+<text x="967" y="464" font-size="19" font-weight="700" text-anchor="end" fill="#64798c">20.0</text>
+</svg>

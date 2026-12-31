@@ -1,98 +1,244 @@
-# KeyGraph Engineering (KGE) — v2.3.0: Persistent Session Memory
+# KeyGraph Engineering
 
-KGE recalls repository decisions, failed approaches, output rules, file anchors, and durable session history from local memory. It also queries source relationships from a local Graphify export. The same CLI and stdio MCP tools work across Codex, Claude Code, Gemini CLI, Antigravity, Cursor, VS Code, and other MCP-capable agents.
+KeyGraph Engineering (KGE) gives coding agents local repository memory. Save a decision, a failed approach, and the file that explains them. When a later prompt matches a keyword or alias, KGE returns a compact set of relevant notes and flags file references that need rechecking. It can also enforce output rules, resume unfinished work, and query an optional Graphify source index.
 
-## Architecture & Memory Layers
+For example, an agent investigating “penny drift” can recover why invoice totals use `Decimal`, see that rounding a float already failed, and open the exact line before editing.
+
+[Install KGE](#install-on-your-device) · [Releases and packages](#releases-and-packages) · [TractionDiff benchmark](#tractiondiff-benchmark) · [Contributors](#contributors) · [License](#license)
+
+## About
+
+KGE stores memory in each Git project. Coding agents can recall past decisions, review failed approaches, and resume unfinished work from a file or line number. Connect an agent over MCP, use hooks for automatic recall, or call the CLI from a terminal.
+
+## How it works
 
 ```mermaid
 flowchart TD
-    Agents["Coding Agents (Codex, Claude Code, Gemini, Antigravity)"] --> Hooks["Lifecycle Hooks (python3 -S / daemon)"]
-    Agents --> MCP["stdio MCP Server (kge-mcp / mcp_server.py)"]
-    Agents --> CLI["CLI (kge / .kge/kge/cli.py)"]
-
-    Hooks --> Capture["capture.py (Scrubbing, Dedup, Recovery)"]
-    MCP --> Recall["recall.py / work.py / search.py"]
-    CLI --> Recall
-    CLI --> Backup["backup.py (Daily Snapshots, Restore, Doctor)"]
-    MCP --> Sessions["sessions.py / db.py"]
-    CLI --> Sessions
-    Capture --> DB["SQLite Schema v7 (.kge/memory.sqlite, WAL)"]
-    Sessions --> DB
-    Recall --> DB
-    Recall --> YAML["YAML Store (.kge/memory.yaml & archive.yaml)"]
-    Backup --> DB
-    Backup --> YAML
-    Backup --> Snapshots[".kge/backups/ (0o700 / 0o600, .kge archives)"]
+    Facts["Session notes or Git history"] --> YAML[("YAML notes and aliases")]
+    Hooks["Agent hooks or CLI / MCP"] <-->|"Pins, checkpoints, and check receipts"| DB[("SQLite")]
+    Graph["Optional Graphify export"] --> DB
+    Prompt["New prompt"] --> Recall["Match keywords and check file anchors"]
+    YAML --> Recall
+    DB --> Recall
+    Recall --> Context["Relevant notes within the token budget"]
+    DB --> Query["Resume work or query callers, tests, and impact"]
 ```
 
-| Layer | Backing Store | Purpose | Retention & Limits |
-| --- | --- | --- | --- |
-| **Working memory** | `.kge/memory.sqlite` cache tables (`sessions`, `session_cache`, `work_checkpoints`, `check_receipts`) | Fast hook startup, active task checkpoints, current verification receipts | 50-row `sessions` cache; `<= 280` token recall and handoff budget |
-| **Long-term memory** | `.kge/memory.yaml`, `.kge/archive.yaml`, SQLite `nodes`/`edges`/`aliases`/`graphify_*` | Curated decisions, dead ends, aliases, output directives, code graph | 400 hot YAML keywords (`COLD_SCORE=0.30`), 4000 cold archive; evicted/changed entries logged to `memory_revisions` |
-| **Session history** | `.kge/memory.sqlite` schema v7 (`session_records`, `session_events`, `checkpoint_revisions`, `verification_history`, `memory_revisions` + FTS5) | Permanent, searchable, cross-agent timeline and audit trail | No 50-session eviction; durable `WAL` + `synchronous=FULL` commits |
+A **keyword** is the stable name of a memory entry. An **alias** maps a phrase people use to that entry. An **anchor** points to a file and line so the agent can check the original context. A uniquely relocated anchor is reported as shifted. A changed or missing anchor is reported as stale when KGE cannot verify a move. Read that file before relying on the historical note.
 
-## Setup & Installation
+## TractionDiff benchmark
 
-### Checkout-local (recommended for hooks)
+How much context does an agent need to recover a past decision? In a [KGE v2.2.0 case study](docs/benchmarks/tractiondiff.md) on 19 curated TractionDiff notes, short keywords with FastEmbed retrieved the expected fact for **35 of 43 prompts (81.4%)**. With a 600-token budget, recall averaged **203.5 estimated tokens per turn**. Including three full documents matched 42 of 43 prompts at 39,194 estimated tokens per turn.
 
-The checked-in `.codex/hooks.json` runs out of the box with Python 3.10+ and Git. `SessionStart` and `PostToolUse` execute with `python3 -S` (stdlib-only, no PyYAML required) so durable SQLite history, checkpoints, and contract checks remain fast and dependency-free. Install PyYAML to enable YAML session-note capture and combined recall:
+![TractionDiff retrieval results. At a 600-token budget, FastEmbed found 35 of 43 expected facts with 6 false hits on 15 unrelated technical prompts. Core BM25 found 29 with 2 false hits.](docs/benchmarks/recall.svg)
+
+- **For smaller prompts**, try a 240-token budget. Short keywords with FastEmbed still matched 34 of 43 prompts and averaged 145.1 estimated tokens.
+- **For fewer irrelevant notes**, try Core BM25 first. At a 600-token budget it returned irrelevant context on 2 of 15 related technical questions, compared with 6 of 15 for FastEmbed. Both preserved all eight failure warnings.
+- **For interactive use**, keep `kge-mcp` running. Median FastEmbed retrieval took 10.1 ms with a warm server and 878.3 ms when starting the CLI for each request.
+
+These are reported retrieval results from one repository. The study did not measure whether agents completed more coding tasks or spent less overall. See the [full results, settings and limitations](docs/benchmarks/tractiondiff.md) or run the [local checks](#measured-results) below.
+
+## Install on your device
+
+Install the package once and connect it to each Git project where you want memory. Use Git and Python 3.10+ with SQLite FTS5 and its trigram tokenizer. The Python package installs PyYAML automatically. You can use any coding agent that supports local stdio MCP or can run terminal commands.
+
+Download the wheel from [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases). From the directory containing the wheel, install it in its own environment with [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/).
 
 ```sh
-python3 -m pip install -r .kge/requirements.txt
+pipx install ./keyword_engineering-2.2.1-py3-none-any.whl
+# Or use uv
+uv tool install ./keyword_engineering-2.2.1-py3-none-any.whl
 ```
 
-Start Codex from the checkout and trust the project. Review the four hook commands in `/hooks` and confirm the `kge` server in `/mcp`.
+From a source checkout, use `pipx install .`, `uv tool install .`, or `python -m pip install .` in an activated virtual environment. Use the corresponding tool's uninstall command with the package name `keyword-engineering` to remove the installed commands. Project memory stays in each repository's `.kge/` directory.
 
-### Python package (`2.3.0`)
+If a Linux non-login shell cannot find KGE after a `uv tool install`, run `export PATH="$(uv tool dir --bin):$PATH"` in that shell or use `"$(uv tool dir --bin)/kge"` directly. The tool environment already includes PyYAML. Source entry points use the Python environment from which you launch them.
 
-`pyproject.toml` packages `.kge/kge/` as `keyword-engineering` `2.3.0` without moving `.kge/kge/` or breaking `.codex/hooks.json`:
+### Install with Docker
+
+Pull the public KGE image from GitHub Container Registry. Anyone can pull it without signing in.
 
 ```sh
-python3 -m pip install .
-kge doctor --root /path/to/repo
-kge-mcp --root /path/to/repo
+docker pull ghcr.io/captainrushi/keygraph-engineering:2.2.1
 ```
 
-> **Note:** When running the installed `kge` or `kge-mcp` entry point from outside a checkout, pass `--root /path/to/repo`. Running `python3 .kge/kge/cli.py` directly inside a checkout detects the repository root automatically.
-
-### Docker (`2.3.0`)
-
-Build and run the minimal non-root container (`python:3.12-slim` with `git` and `PyYAML>=6.0,<7`):
+From the root of a Git project, run `kge doctor` using the container. The bind mount keeps KGE memory in your project directory.
 
 ```sh
-docker build -t kge:2.3.0 .
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kge:2.3.0 doctor --root /workspace
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kge:2.3.0 sessions --root /workspace
+docker run --rm --user "$(id -u):$(id -g)" \
+  --mount "type=bind,source=$PWD,target=/work" \
+  ghcr.io/captainrushi/keygraph-engineering:2.2.1 doctor
 ```
 
-Passing `--user "$(id -u):$(id -g)"` keeps host ownership consistent for `0o700`/`0o600` files inside `.kge/`.
+### Connect your coding agent
 
-### Registering stdio MCP
+Open a terminal in the Git project the agent will work on. Run `kge doctor` to check Git, Python, SQLite and PyYAML. Then run the setup command for your client. Setup adds local KGE data paths to Git's local exclude file and prints a configuration snippet. Merge the snippet into the existing settings, then restart or reload the client. Absolute paths in the snippet tie that server to the selected project and Python installation. Run setup again if either moves.
 
-For Claude Code, Gemini CLI, Antigravity, Cursor, VS Code, or another stdio MCP client, register a server named `kge`:
+| Client | Generate configuration | Where to put it |
+| --- | --- | --- |
+| Codex | `kge setup codex` | Project `.codex/config.toml` |
+| Claude Code | `kge setup claude` | Project `.mcp.json` |
+| Claude Code hooks | `kge setup claude-hooks` | Project `.claude/settings.json` |
+| Cursor | `kge setup cursor` | Project `.cursor/mcp.json` |
+| Gemini CLI | `kge setup gemini` | Project `.gemini/settings.json` |
+| Gemini CLI hooks | `kge setup gemini-hooks` | Project `.gemini/settings.json` |
+| VS Code / Copilot | `kge setup vscode` | Project `.vscode/mcp.json` |
+| OpenCode | `kge setup opencode` | Project `opencode.json` |
+| Agent rules block | `kge setup rules` | `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/kge.mdc` |
+| Other local stdio MCP clients | `kge setup mcp` | Client's MCP settings. Use the command and argument list it prints. |
+| Terminal-only agents | `kge setup cli` | No client configuration. Run `kge` commands in the project. |
 
-- **From checkout:** command `python3`, args `["/absolute/path/to/checkout/.kge/kge/mcp_server.py"]` (or add `"--root", "/absolute/path/to/checkout"` for another repo).
-- **From installed package:** command `kge-mcp`, args `["--root", "/absolute/path/to/checkout"]`.
+Use `--root PATH` with setup to target another Git worktree. Manual MCP configuration can also launch `kge-mcp --root PATH` if the client's environment can find `kge-mcp`. For automatic recall and contract checks in Codex, merge the output of `kge setup codex-hooks` into the project's `.codex/hooks.json`. Use `--shell posix` or `--shell powershell` if your hook runner uses a different shell from the platform default. Review and trust the project settings, then check `/hooks` and `/mcp` in Codex.
 
-## Phases 1–5: Persistent Session Memory
+To enable local dense semantic search (optional; core stays PyYAML-only), install the semantic extra and build the SQLite embedding index:
 
-### Phase 1 — Permanent SQLite Schema v7 Event History
+```sh
+python3 -m pip install 'keyword-engineering[semantic]'
+kge reindex
+kge semantic-status
+```
 
-`.kge/memory.sqlite` upgrades cleanly in place across `0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7` (`MIGRATION_6` is a reserved no-op; `MIGRATION_7` adds the permanent history schema):
+Optional backends can be selected with `KGE_SEMANTIC_BACKEND` (`auto`, `fastembed`, `ollama`, `openai`, `none`) and `KGE_EMBED_MODEL` (or `.kge/config.json`). Tune the cosine cutoff (default `0.64`) per repo via `semantic.min_cosine` in `.kge/config.json` (for example `{"semantic": {"min_cosine": 0.62}}`) or the `KGE_MIN_COSINE` environment variable (`0.0`–`1.0`; env overrides config). Save short mnemonic keywords directly with labels and aliases, inspect them with `show`, filter recall with `label:`, or discover all saved keywords via the `kge://keywords` MCP resource:
 
-- **Tables:** `session_records`, `session_events` (with unique `dedup_key`), `checkpoint_revisions`, `verification_history`, and `memory_revisions` (all standard rowid tables).
-- **Search indexes:** External-content FTS5 tables (`session_records_fts`, `session_events_fts`, `memory_revisions_fts`) using `porter unicode61` with `AFTER INSERT`/`UPDATE`/`DELETE` sync triggers.
-- **Durability:** Runs in `WAL` mode with `foreign_keys=ON` and `busy_timeout=5000`. Reads and fast hooks keep `synchronous=NORMAL`; durable history writes wrap transactions in `db.durable_write(cx)`, switching to `PRAGMA synchronous=FULL` before `BEGIN IMMEDIATE` and restoring `NORMAL` in `finally`.
-- **Compatibility:** Existing cache tables (`sessions`, `session_cache`, `work_checkpoints`, `check_receipts`) keep their exact column layouts and fast bounded limits.
+```sh
+kge save pdf-font --ok "Embed JetBrains Mono with { subset: false }." --fail "Subsetting corrupts glyphs." --where lib/export/pdf-layout.ts:79 --label pdf,invariant --alias "blank pdf glyphs"
+kge show pdf-font
+kge label pdf-font add gotcha
+kge labels
+kge kge_recall "label:pdf blank glyphs" --max-tokens 240
+kge kge_compress_session first-note "Decision: Keep price calculations in integer cents." --keyword cents --label billing
+```
 
-### Phase 2 — Automatic Capture & Crash Recovery
+The installed CLI discovers the current Git project even from a subdirectory. To use the original source entry points in the KGE checkout, run `python -m pip install -r .kge/requirements.txt` to install dependencies, then run `python .kge/kge/cli.py`. The checkout's own Codex [hook configuration](.codex/hooks.json) and [MCP configuration](.codex/config.toml) continue to use those source entry points.
 
-- **Hook capture:** `capture.py` hooks into `hook-session-start`, `hook-pre-prompt`, `hook-post-tool`, and `hook-stop` with idempotent `dedup_key` (SHA-256) inserts. No-op `PostToolUse` events skip SQLite completely to keep hook latency low.
-- **Interrupted session recovery:** `detect_interrupted_sessions` runs lazily on `SessionStart`, marking stale `active` sessions (`ended_at IS NULL`) as `interrupted` with `incomplete_flag=1` and logging an `interrupted` event.
-- **Failure visibility:** `record_capture_failure` records sanitized `capture_error` events and prints warnings to `stderr` rather than silently discarding failures. Corrupt YAML never aborts committed SQLite captures.
-- **Legacy migration:** Run `migrate-legacy` (`--no-yaml` to skip YAML) to idempotently import existing SQLite `sessions`, `work_checkpoints`, `check_receipts`, `nodes`, and (when PyYAML is installed) `.kge/memory.yaml` / `.kge/archive.yaml` entries without creating duplicates.
+## Walkthrough — remember an invoice rounding decision
 
-### Phase 3 — Search, Inspection & CLI Commands
+Run this block from the KGE checkout in Bash. It makes a temporary Git repository, saves one memory, runs a one-test regression suite, and then changes the anchored line. The temporary repository is removed on exit.
+
+```bash
+(
+  set -e
+  cli="$PWD/.kge/kge/cli.py"
+  demo=$(mktemp -d "$PWD/.kge-demo.XXXXXX")
+  trap 'rm -rf -- "$demo"' EXIT
+  cd "$demo"
+  git init -q
+  printf '.kge/\n__pycache__/\n' > .gitignore
+
+  cat > invoice.py <<'PY'
+from decimal import Decimal, ROUND_HALF_UP
+
+def round_total(total):
+    return total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+PY
+
+  cat > test_invoice.py <<'PY'
+from decimal import Decimal
+from unittest import TestCase
+
+from invoice import round_total
+
+class InvoiceTest(TestCase):
+    def test_half_cent(self):
+        self.assertEqual(round_total(Decimal("2.675")), Decimal("2.68"))
+PY
+
+  python3 "$cli" kge_compress_session --root "$demo" rounding-demo - <<'NOTES'
+Decision: Use Decimal with ROUND_HALF_UP for invoice totals in invoice.py:4.
+Failure: Rounding a float sent 2.67 for a total of 2.675.
+NOTES
+
+  python3 "$cli" kge_alias --root "$demo" "penny drift" invoice-py
+  python3 "$cli" kge_recall --root "$demo" "Investigate penny drift" --max-tokens 240
+
+  python3 "$cli" work-save invoice-rounding --root "$demo" <<'JSON'
+{"goal":"Check invoice rounding","next_step":"Run the half-cent regression test","files":["invoice.py:4"]}
+JSON
+  python3 "$cli" verify --root "$demo" --task invoice-rounding -- python3 -m unittest test_invoice
+  python3 "$cli" work-resume invoice-rounding --root "$demo"
+
+  python3 - <<'PY'
+from pathlib import Path
+
+path = Path("invoice.py")
+path.write_text(path.read_text().replace("ROUND_HALF_UP", "ROUND_DOWN"))
+PY
+
+  python3 "$cli" kge_recall --root "$demo" "Investigate penny drift" --max-tokens 240
+  python3 "$cli" check-status --root "$demo" --task invoice-rounding -- python3 -m unittest test_invoice
+)
+```
+
+The first recall returns `invoice-py` even though the prompt mentions only the alias. These fields are from that run, reformatted from the compact output.
+
+```yaml
+keywords:
+  invoice-py:
+    where: "invoice.py:4"
+    ok: "Use Decimal with ROUND_HALF_UP for invoice totals in invoice.py:4."
+    fail: "Rounding a float sent 2.67 for a total of 2.675."
+    sessions: [rounding-demo]
+```
+
+| Step | Observed result | What it means |
+| --- | --- | --- |
+| Verify the fixture | `Ran 1 test` and `KGE_VERIFY_RESULT=passed` | The half-cent case returned `2.68`. |
+| Resume the checkpoint | Anchor `unchanged`, receipt `current` | The saved file and test evidence match the worktree. |
+| Recall after switching to `ROUND_DOWN` | `stale: true` at `invoice.py:4` | The note describes an earlier version of the code. |
+| Look up the same check | `"result": "passed", "freshness": "stale"` | The earlier check passed. Run the test again to verify the edit. |
+
+## Use KGE in a project
+
+### Save and recall repository knowledge
+
+- Use `kge_compress_session SESSION SOURCE` with labeled `Decision:`, `Failure:`, and `Out:` lines, a supported Codex or Claude JSONL transcript, a Markdown decision log, or a Git patch. A Markdown file path preserves section anchors. Use `-` to stream Git patches from stdin, for example `git log -p | kge kge_compress_session git-history -`.
+- Use `kge_recall PROMPT --max-tokens 240` for a compact slice of matching notes and SQLite pins. Recall searches current and archived notes and gives decision and failure text priority over extra file pointers. Use `kge_alias PHRASE KEYWORD` for recurring wording. `kge_get KEYWORD` shows the full stored notes, earlier facts, and current file-anchor status.
+- Use `kge_link SRC DST REL` to record a verified relationship. Supported relationships are `causes`, `fixes`, `depends_on`, `part_of`, and `breaks`. MCP also exposes `kge_pin`, `kge_expand`, `kge_expand_many`, `kge_learn_alias`, and `kge_session_close`. Supplying `weight` to the MCP `kge_link` tool links SQLite pins.
+
+Source paths passed as strings to the compressor must point to regular files within the repository. Use stdin for external input and keep secrets and private material out of memory. KGE retains accepted decisions and failed approaches when a file receives new notes. Recall can excerpt those notes to meet the requested budget. YAML recall checks up to five referenced files for staleness. Above 400 keywords, KGE moves entries scoring below 0.30 to the archive first, then uses score and age. Storage limits reject oversized updates with an error so existing notes remain readable.
+
+### Enforce output and verification rules
+
+For example, prompt Codex with `Fix invoice rounding @only_files:billing/** @keep_tests` to restrict changed paths, preserve tests, and require passing test evidence after the last edit. `@max_diff_lines:20` requires a complete unified diff and counts added and removed lines. `@diff_only`, `@no_prose`, and `@strict_ts` control patch format, prose, and TypeScript checks.
+
+| Codex hook | What KGE does |
+| --- | --- |
+| SessionStart | Restores the memory index and latest visible summary. Restores an eligible work checkpoint on startup, resume, or compaction. |
+| UserPromptSubmit | Matches aliases, file references, and normalized errors. Follows SQLite memory links of weight 0.65 or higher for up to two hops and adds matching YAML when space allows. |
+| PostToolUse | Tracks changed paths and check evidence. Records normalized failure signatures and detects repeated failures. |
+| Stop | Checks active contracts, requests up to three corrections, and records a one-line outcome. With PyYAML, an accepted stop can also capture session notes. |
+
+Routine SQLite recall uses up to 56 estimated tokens. The shared default for the prompt hook is 280 estimated tokens. Set `--token-cap` to change that budget and `--context-window` to cap it at 15% of the specified window.
+
+Use `check -- COMMAND` when a shell hook omits the command exit code. Use `verify -- COMMAND` to stream test or typecheck output, preserve the exit status, and record a receipt. Passing test receipts require a recognized, nonempty test summary and a stable fingerprint of tracked and nonignored files during the run. Help, list, collection, and dry-run modes do not count as test evidence.
+
+### Pause and resume work
+
+Save the goal, progress, next action, blockers, and file anchors with `work-save TASK` or the MCP tool `kge_work_save`. Resume from another session with `work-resume TASK` or `kge_work_resume`. KGE reports which files changed and shows any check receipts attached with `verify --task TASK -- COMMAND`. Checkpoints are scoped to the worktree and branch.
+
+Use `check-status --task TASK -- COMMAND` with the same arguments and working directory to look up the receipt. The MCP tool `kge_check_status` takes an argument array and an optional repository-relative `cwd`. Omit the task flag to look up a standalone receipt.
+
+Omit the task ID when resuming to find the sole open checkpoint. Set `session_id` when saving to bind automatic recall to a specific session. Updates preserve omitted fields. Use `status: done` to finish the checkpoint and `revision` to reject an update based on an older version.
+
+### Find callers and test candidates
+
+With Graphify on `PATH`, build a code-only index in a project that contains `invoice.py`. Or import an existing Graphify JSON export with `import-graphify path/to/graph.json`.
+
+```sh
+kge graphify-index
+kge graphify-query 'invoice.py::round_total' --kind callers --depth 3
+kge graphify-query 'invoice.py::round_total' --kind tests --depth 3
+```
+
+Use `--kind callees` for functions the symbol calls and `--kind impact` to trace affected callers and files. The MCP equivalent is `kge_graph_query`. Results include file locations and available edge confidence. Test candidates come from static call paths and naming conventions. Run the candidates to verify behavior.
+
+Exports up to 8 MiB are accepted. Each branch and export path owns a snapshot. Re-importing refreshes its anchors and removes obsolete facts. Use the same `--source-id NAME` for successive exports of one source. When import omits edges, `skipped_edge_reasons` lists the counts. Self-loops are omitted, and duplicate edge records are merged. Importing a source graph does not create session notes. A prompt that only matches Graphify hints can return an empty `kge_recall` result while `graphify-query` and the prompt hook still return source information. [Source graph implementation](.kge/kge/source_graph.py)
+
+## Persistent session memory
+
+KGE v2.3.0 records session events, checkpoint revisions, verification history, and keyword revisions in SQLite. Hooks keep capture local, filter sensitive paths, and recover interrupted sessions on startup. Schema v8 preserves the v2.2 label and embedding index alongside this history. Run `kge migrate-legacy` to import older SQLite and YAML records into session history.
+
+### Search, Inspection & CLI Commands
 
 All new CLI commands output JSON on stdout, accept `--root PATH`, and work with both `python3 .kge/kge/cli.py` and the installed `kge` command:
 
@@ -134,7 +280,7 @@ Command aliases: `session-search` (`search`), `session-resume` (`resume`), `sess
 
 Search ranking prioritizes (1) exact keyword slug match, (2) exact file path match, (3) FTS5 `bm25()` (safe escaping prevents punctuation syntax errors), (4) pure-stdlib stem/synonym/trigram fallback, and (5) recency tiebreaker. Date filters support `today`, `yesterday`, `last 7d`, `24h`, `YYYY-MM-DD`, ISO 8601 datetimes, and epoch timestamps.
 
-### Phase 4 — Cross-Agent Continuity & 8 New MCP Tools
+### Cross-Agent Continuity & 8 New MCP Tools
 
 KGE v2.3.0 adds **8 MCP tools** (stdio, `additionalProperties: false`, stdlib-only lazy imports):
 
@@ -148,8 +294,6 @@ KGE v2.3.0 adds **8 MCP tools** (stdio, `additionalProperties: false`, stdlib-on
 | `kge_session_timeline` | Chronological event stream merging events, checkpoint revisions, and verifications | *(none)* |
 | `kge_memory_history` | Newest-first revision audit trail for a keyword (`sqlite` or `yaml`) | `keyword` |
 | `kge_memory_health` | Read-only SQLite, WAL, FTS/count, permission, backup, and `.gitignore` diagnostics | *(none)* |
-
-Existing MCP tools remain available: `kge_recall`, `kge_get`, `kge_compress_session`, `kge_alias`, `kge_link`, `kge_pin`, `kge_expand`, `kge_expand_many`, `kge_learn_alias`, `kge_session_close`, `kge_graph_query`, `kge_work_save`, `kge_work_resume`, and `kge_check_status`.
 
 When switching between **Codex**, **Claude Code**, **Gemini CLI**, and **Antigravity**, pass the compact handoff YAML generated by `kge_session_resume` / `kge resume --handoff`. It stays within **280 tokens**, uses pure-stdlib safe YAML emission, revalidates file anchors and test receipts against the current worktree, and includes an `expand` pointer for deeper inspection:
 
@@ -176,61 +320,13 @@ expand: kge_session_expand kge-0123456789ab
 
 `recall.py` also supports `session_pointers` / `include_history` to emit compact `history:` expansion pointers inside the shared `max_tokens` budget.
 
-### Phase 5 — Backup, Restore, Portable Archives & Doctor
+### Backup, Restore, Portable Archives & Doctor
 
 - **Automatic daily snapshots:** On committed durable writes, `backup.maybe_daily_backup` creates at most one `reason="daily"` snapshot per UTC day in `.kge/backups/snap-<YYYYMMDDTHHMMSSZ>-<short_id>/`. Backups use `sqlite3.Connection.backup()` (safe under live `WAL` writes, stored with `DELETE` journal mode so snapshots carry no sidecars), copy `memory.yaml` / `archive.yaml` under `.kge/memory.lock`, and write `manifest.json` with SHA-256 digests, sizes, schema version, and row counts.
 - **Retention policy:** Grandfather-Father-Son pruning keeps **7 daily / 4 weekly / 3 monthly** snapshots, while protecting the latest 3 `pre-restore` snapshots and any `pre-restore` snapshot `<= 30` days old. Same-day `manual` snapshots are preserved during auto-prune.
 - **Portable archives:** `kge backup --output path/to/file.kge` exports a flat, `0o600` `.kge` tar.gz archive validated by `kge backup validate`.
 - **Safe restore:** `kge restore <id_or_path> --dry-run` validates checksums, rejects symlinks/path traversal/extra files, checks `PRAGMA integrity_check`, and previews the plan without mutating disk. Running with `--confirm` creates a `pre-restore` snapshot, stages files in `.kge/.restore-staging-<id>/`, clears stale `-wal`/`-shm`/`-journal` files under `memory.lock`, swaps atomically via `os.replace`, re-runs `PRAGMA integrity_check`, and rolls back automatically on any failure.
 - **Doctor:** `kge doctor` combines `memory_health` with latest backup validation, POSIX `0o700`/`0o600` permission checks, `.gitignore` coverage for `.kge/backups/` and `.kge/.restore-staging-*/`, leftover staging/lock/WAL checks, pending legacy import counts, and actionable recommendations.
-
-## YAML Memory & Legacy SQLite Commands
-
-```sh
-git log -10 -p | python3 .kge/kge/cli.py kge_compress_session git-history -
-python3 .kge/kge/cli.py kge_recall "context packing" --max-tokens 240
-python3 .kge/kge/cli.py kge_get upgrade-kge-context-packing-and-repository-memory
-python3 .kge/kge/cli.py kge_alias "memory packing" upgrade-kge-context-packing-and-repository-memory
-python3 -m unittest discover -s .kge/tests -v
-```
-
-- For plain-text sources, use visible lines such as `Decision: Preserve indexed aliases in .kge/kge/compiler.py:1`, `Failure: Short error signature`, and `Out: @keep_tests`. The compressor also accepts Codex/Claude JSONL and Git patches. File paths passed to `kge_compress_session` must stay inside the repository without symlinks or secret/internal paths; use `-` on stdin for external content.
-- Recall searches YAML keywords, aliases, decisions, and failed approaches, hashing up to five referenced non-secret worktree files (`shifted: true` on verified moves, `stale: true` otherwise). Above 400 keywords, entries scoring below `0.30` (and then lowest-score/oldest) move to `.kge/archive.yaml` (`COLD_LIMIT=4000`). Both YAML files are written as JSON-compatible YAML for fast cold loads, and changes/evictions are recorded in `memory_revisions` (with visible `stderr` warnings on `COLD_LIMIT` or `MAX_YAML_BYTES` overflow).
-- SQLite commands requiring no third-party packages: `kge_pin`, `kge_expand`, `kge_expand_many`, `kge_learn_alias`, `kge_session_close`, `stats`, `cochange`, `daemon`, `check`, and `import-graphify`. Pass `weight` to `kge_link` to link SQLite pins.
-
-## SQLite Hook Lifecycle
-
-- **SessionStart:** Restores the anchor index, latest visible delta, and unambiguous checkpoint; lazily marks stale `active` sessions as `interrupted`. Compaction and clear reset session recall.
-- **UserPromptSubmit:** Matches aliases, code references, and normalized error signatures, following memory links of weight `>= 0.65` for two hops. Routine SQLite packets use up to 56 estimated tokens; source hints, higher-risk turns, and matching YAML notes share the default `280` budget (`--token-cap` / `--context-window` override with a 15% ceiling). Records a scrubbed `user_intent` summary (never the raw prompt).
-- **PostToolUse:** Tracks patch paths and check receipts, flagging repeated failures, `SHIFTED` moves, and `STALE:read_file_first` anchors. Captures bounded `file_edit` / `command_check` / `decision` events while filtering sensitive paths and omitting raw output.
-- **Stop:** Checks unified diff, prose, TypeScript, and test preservation (`@max_diff_lines:20`, `@only_files:src/**`), requests up to three corrections, records a one-line summary, boosts useful memories, and promotes recurring unaliased phrases after two distinct turns.
-- **Exit-code wrapper & daemon:** Use `python3 .kge/kge/cli.py check -- <command>` when shell hook payloads omit exit codes (supports safe leading `cd`, `2>&1`, and bounded `head`/`tail`). Run `python3 .kge/kge/cli.py daemon` in a separate terminal to serve hooks over `.kge/hook.sock` (exits after ten idle minutes).
-
-## Source Graph
-
-With Graphify on `PATH`, build a local code-only index and query callers, callees, impacted files, or tests:
-
-```sh
-python3 .kge/kge/cli.py graphify-index
-python3 .kge/kge/cli.py graphify-query calculate_tax --kind callers --depth 3
-python3 .kge/kge/cli.py graphify-query billing/tax.py::calculate_tax --kind tests --depth 3
-python3 .kge/kge/cli.py import-graphify path/to/graph.json --source-id my-service
-```
-
-Exports up to 8 MiB are accepted per branch and snapshot source; re-importing refreshes anchors and replaces removed source facts.
-
-## Checkpoints & Verification Receipts
-
-```sh
-python3 .kge/kge/cli.py work-save invoice-rounding --agent codex --completed "Reproduced bug" --pending "Add test" --ref billing/tax.py <<'JSON'
-{"goal":"Fix invoice rounding","next_step":"Add the regression test","files":["billing/tax.py"]}
-JSON
-python3 .kge/kge/cli.py work-resume invoice-rounding
-python3 .kge/kge/cli.py verify --task invoice-rounding --session-id kge-0123456789ab -- python3 -m unittest discover -s tests
-python3 .kge/kge/cli.py check-status --task invoice-rounding -- python3 -m unittest discover -s tests
-```
-
-Every `work-save` updates `work_checkpoints` (fast cache) and appends an immutable row to `checkpoint_revisions`. Every `verify` updates `check_receipts` (exact 10 columns, no raw test names or tracebacks) and appends an immutable row to `verification_history`. Checkpoints and handoffs stay strictly scoped to the current branch and worktree by default. A passing receipt is current only when the worktree fingerprint (ignoring `.kge/backups/` and `.kge/.restore-staging-*`) matches before and after the run and the runner emitted a recognized nonempty test summary.
 
 ## Privacy & Data Protection
 
@@ -239,21 +335,69 @@ Every `work-save` updates `work_checkpoints` (fast cache) and appends an immutab
 - **File permissions & symlink safety:** On POSIX systems, `.kge/`, `.kge/backups/`, snapshot directories, and staging directories are enforced to mode `0o700`; `memory.sqlite` (and `-wal`/`-shm`), `memory.yaml`, `archive.yaml`, `memory.lock`, snapshot files, and exported `.kge` archives are enforced to mode `0o600`. Symlinks are rejected across storage, capture, backup, and restore paths.
 - **Explicit deletion & backup retention:** `kge session delete <id> --confirm` (required in non-interactive shells; interactive TTY prompts for confirmation) cascades deletion of `session_events` and nulls foreign-key references on `checkpoint_revisions`, `verification_history`, and `memory_revisions` inside a durable transaction. Deleting a live session **does not** remove it from earlier snapshots in `.kge/backups/` or exported `.kge` archives until those backups age out under retention or are manually deleted.
 
-## Benchmarks
+## Measured results
 
-Latency, storage, and retrieval targets from the v2.3.0 specification are release goals rather than universal guarantees across hardware and repository sizes. Run the local benchmark scripts to measure performance on your own environment:
+The checks below use KGE's own Git history and generated fixtures. They run independently of the [TractionDiff benchmark](docs/benchmarks/tractiondiff.md). The Git-history audit reads up to 20 commits from the current `HEAD`, so its inputs change as the repository evolves.
+
+The Git-history audit ran against 13 commits through `715abfbc`. For all 10 prompts drawn from commit subjects and changed files, at least one expected file appeared in the top three results. Warm recall took 3.55 ms at the median and 6.25 ms at p95 across 100 calls.
+
+| Git-history audit | Bytes | Estimated tokens |
+| --- | ---: | ---: |
+| Raw commit patches | 1,091,463 | 528,653 |
+| Saved `memory.yaml` | 43,680 | 22,415 |
+| One recalled slice | 385 | 233 |
+
+Reproduce the [Git-history audit](.kge/tests/test_real_world.py) and [fixture benchmark](.kge/tests/benchmark_kge.py) from the checkout.
 
 ```sh
-python3 .kge/tests/benchmark_v230.py
-python3 .kge/tests/benchmark_kge.py
+python3 -m unittest discover -s .kge/tests -p test_real_world.py -v
+python3 .kge/tests/benchmark_kge.py --samples 25
 ```
 
-## Assumptions & Limitations
+The measurements were made on Linux x86-64 with Python 3.12.14. The fixture benchmark uses generated inputs and a v1-style baseline. Both packets use the same weighted KGE token estimator. Prompt-hook latencies depend on the machine and include 25 samples per path.
 
-- **Zero-loss scope:** Durability guarantees (`WAL` + `synchronous=FULL` via `durable_write`) apply to **committed** SQLite records. Writes interrupted before `COMMIT`, ungraceful process termination before a hook runs, or filesystem corruption outside SQLite's control are outside that guarantee; failed captures log sanitized `capture_error` records when possible.
-- **PyYAML dependency:** Core SQLite history, hooks, search, checkpoints, verification, backups, and MCP server tools run with Python stdlib alone (`python3 -S`). Reading, writing, or importing `.kge/memory.yaml` and `.kge/archive.yaml` requires `PyYAML>=6.0,<7`.
-- **Single-machine scope:** Branch/worktree isolation is enforced locally. A web dashboard and live multi-machine team sync are **not** included in v2.3.0 and are planned for future releases.
+| Fixture | v1 baseline | v2 implementation |
+| --- | ---: | ---: |
+| Dense recall packet, estimated tokens | 535 | 246 |
+| Normalized stack matched after removing overlapping diagnostic prose | 0/1 | 1/1 |
+| Previously unaliased prompts matched after two confirmations | 0/4 | 4/4 |
+| SQLite size with 60 nodes after WAL checkpoint | 90,112 bytes | 122,880 bytes |
+| SQLite size with 200 nodes after WAL checkpoint | 237,568 bytes | 237,568 bytes |
+| SQLite size with 500 nodes after WAL checkpoint | 454,656 bytes | 464,896 bytes |
+
+In the file-edit fixture, a distant edit made the v1 anchor stale. The v2 anchor stayed fresh. Adding a header moved it from `payment.py:12` to `payment.py:32`. Editing the anchor itself marked it stale.
+
+| Prompt-hook path | Median | p95 |
+| --- | ---: | ---: |
+| Direct CLI | 41.29 ms | 51.28 ms |
+| CLI through the daemon, including Python startup | 26.51 ms | 37.30 ms |
+| Resident client to the Unix socket | 0.36 ms | 0.56 ms |
+
+Run the full suite with `python3 -m unittest discover -s .kge/tests -v`.
+
+## Releases and packages
+
+Each Python release on [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases) can distribute a wheel and source archive. Use the wheel to install the CLI and MCP server on your machine.
+
+The public [GitHub container package](https://github.com/CaptainRushi/KeyGraph-Engineering/pkgs/container/keygraph-engineering) provides the core CLI with Python, Git, and PyYAML preinstalled. See [Install with Docker](#install-with-docker) for the commands.
+
+### Build the Python package
+
+From the source checkout, run `uv build` to write the wheel and source distribution to `dist/`. Install the wheel in a clean environment and run `kge doctor` from a separate Git repository to check the installed entry point and dependencies.
+
+## Local storage and maintenance
+
+The ignored files `.kge/memory.yaml` and `.kge/archive.yaml` hold active and archived notes. KGE writes JSON-compatible YAML and can still read older block-style YAML. The ignored SQLite database at `.kge/memory.sqlite` stores pins, checkpoints, receipts, and imported source data. KGE upgrades version 1 databases in place, preserves existing pins and links, and adds line-window fingerprints to eligible legacy pins on lookup.
+
+Use `kge stats` to inspect the database or `kge cochange` to update file-pair history from recent Git commits. On Linux and macOS, run `kge daemon` in a separate terminal to enable the optional Unix socket. Hooks use it when available and fall back to direct execution. The daemon exits after ten idle minutes.
+
+## Contributors
+
+- [Rushikesh Anil Bodakhe (@CaptainRushi)](https://github.com/CaptainRushi) created and maintains KeyGraph Engineering.
+- Thanks to **Claude Code**, **Codex**, and **Google Antigravity** for assisting with the project.
+
+See the [GitHub Contributors page](https://github.com/CaptainRushi/KeyGraph-Engineering/graphs/contributors) for commit history.
 
 ## License
 
-MIT License.
+KeyGraph Engineering is available under the [MIT License](LICENSE).

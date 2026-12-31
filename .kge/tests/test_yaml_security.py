@@ -327,7 +327,7 @@ print(json.dumps({{"pin_err": pin["result"].get("isError", False),
         self.assertEqual(len(self.client.store.load()["keywords"]), yaml_store.HOT_LIMIT)
         self.assertEqual(len(self.client.store.load(archive=True)["keywords"]), 50)
 
-    def test_hook_source_rejects_cross_project_and_symlink_transcripts(self):
+    def test_hook_transcript_rejects_cross_project_and_symlink_transcripts(self):
         codex_home = self.base / "codex"
         claude_home = self.base / "claude"
         (codex_home / "sessions").mkdir(parents=True)
@@ -359,14 +359,42 @@ print(json.dumps({{"pin_err": pin["result"].get("isError", False),
         claude_same.write_text(json.dumps({"cwd": str(self.root)}) + "\n", encoding="utf-8")
 
         with patch.dict(os.environ, {"CODEX_HOME": str(codex_home), "CLAUDE_CONFIG_DIR": str(claude_home)}):
-            self.assertIsNone(self.client._hook_source(str(codex_other)))
-            self.assertIsNone(self.client._hook_source(str(codex_link)))
-            self.assertIsNone(self.client._hook_source(str(claude_other)))
-            self.assertEqual(self.client._hook_source(str(codex_same)), codex_same.resolve())
-            self.assertEqual(self.client._hook_source(str(claude_same)), claude_same.resolve())
+            self.assertIsNone(self.client._hook_transcript(str(codex_other)))
+            self.assertIsNone(self.client._hook_transcript(str(codex_link)))
+            self.assertIsNone(self.client._hook_transcript(str(claude_other)))
+            self.assertEqual(self.client._hook_transcript(str(codex_same)), codex_same.read_text(encoding="utf-8"))
+            self.assertEqual(self.client._hook_transcript(str(claude_same)), claude_same.read_text(encoding="utf-8"))
             self.client.hook({"hook_event_name": "Stop", "session_id": "cross-proj",
                               "transcript_path": str(codex_other), "stop_hook_active": False}, "Stop")
             self.assertFalse(self.client.store.path.exists())
+
+    def test_stop_captures_latest_turn_from_long_codex_transcript(self):
+        transcript = self.root / "session.jsonl"
+        records = [
+            {"type": "response_item", "payload": {"type": "function_call_output", "output": "x" * tools.MAX_SOURCE_BYTES}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "phase": "final_answer",
+                                             "message": "Decision: Earlier turn used batch mode."}},
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "phase": "final_answer",
+                                             "message": "Decision: Keep settlement offsets in milliseconds."}},
+        ]
+        with transcript.open("w", encoding="utf-8") as stream:
+            for record in records:
+                stream.write(json.dumps(record) + "\n")
+
+        hook = subprocess.run([sys.executable, str(CLI), "hook-stop", "--root", str(self.root)],
+                              input=json.dumps({"session_id": "long-turn", "transcript_path": str(transcript)}),
+                              text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(hook.stdout), {})
+        state = self.client.store.load()
+        self.assertEqual(list(state["keywords"]), ["keep-settlement-offsets-in-milliseconds"])
+        self.assertEqual(state["sessions"]["long-turn"]["delta"], "Keep settlement offsets in milliseconds.")
+
+    def test_recall_finds_an_anchored_decision_in_an_ordinary_question(self):
+        self.client.kge_compress_session("invoice-rule", "Decision: Round invoice totals half up in src/app.py:1.")
+        result = yaml.safe_load(self.client.kge_recall("What rounding rule did we choose for invoice totals?"))
+        self.assertIn("Round invoice totals half up", result["keywords"]["src-app-py"]["ok"])
+        self.assertEqual(self.client.kge_recall("What did we choose for database backups?"), "{}")
 
     def test_recall_token_estimator_matches_packer_and_budget(self):
         sample = "foo_bar_baz::qux[0]+123/456;a=b,c=d"

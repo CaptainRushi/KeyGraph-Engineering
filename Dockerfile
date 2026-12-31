@@ -1,34 +1,21 @@
-FROM python:3.12-slim
+FROM python:3.12-slim-bookworm
 
-LABEL org.opencontainers.image.title="KeyGraph Engineering (KGE)" \
-      org.opencontainers.image.description="Persistent Session Memory and Context Packing for AI Coding Agents" \
-      org.opencontainers.image.version="2.3.0" \
-      org.opencontainers.image.licenses="MIT"
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+LABEL org.opencontainers.image.source="https://github.com/CaptainRushi/KeyGraph-Engineering"
+LABEL org.opencontainers.image.description="KeyGraph Engineering repository memory and verification CLI"
+LABEL org.opencontainers.image.licenses="MIT"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /opt/kge
+WORKDIR /build
+COPY pyproject.toml README.md LICENSE ./
+COPY .kge/kge/*.py ./.kge/kge/
+RUN python -m pip install --no-cache-dir . \
+    && python -c 'import sqlite3; sqlite3.connect(":memory:").execute("CREATE VIRTUAL TABLE fts USING fts5(content, tokenize=trigram)")'
 
-COPY pyproject.toml README.md ./
-COPY .kge/requirements.txt ./.kge/requirements.txt
-COPY .kge/kge ./.kge/kge
-
-RUN pip install --no-cache-dir -r .kge/requirements.txt \
-    && pip install --no-cache-dir --no-deps .
-
-RUN groupadd -r kge \
-    && useradd -r -g kge -d /home/kge -m kge \
-    && mkdir -p /workspace \
-    && chown -R kge:kge /opt/kge /workspace
-
-USER kge
-WORKDIR /workspace
-
+WORKDIR /work
+ENV PYTHONDONTWRITEBYTECODE=1
+USER 1000:1000
 ENTRYPOINT ["kge"]
 CMD ["--help"]

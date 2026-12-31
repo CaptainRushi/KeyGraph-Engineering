@@ -57,7 +57,7 @@ class PersistentMemoryTests(unittest.TestCase):
         return path
 
     def test_v5_and_v6_migrations_and_idempotent_legacy_import(self):
-        for start_version in (5, 6):
+        for start_version in (5, 6, 7):
             with self.subTest(start_version=start_version):
                 root = self.root / f"mig-v{start_version}"
                 db_path = root / ".kge" / "memory.sqlite"
@@ -68,6 +68,11 @@ class PersistentMemoryTests(unittest.TestCase):
                     legacy.executescript(db.MIGRATION_3)
                     legacy.executescript(db.MIGRATION_4)
                     legacy.executescript(db.MIGRATION_5)
+                    if start_version == 6:
+                        legacy.execute("ALTER TABLE nodes ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'")
+                        legacy.executescript(db.MIGRATION_8)
+                    elif start_version == 7:
+                        legacy.executescript(db.MIGRATION_7)
                     legacy.execute(f"PRAGMA user_version={start_version}")
                     legacy.execute(
                         "INSERT INTO nodes(slug,parent,tier,score,where_ref,git_hash,ok_note,fail_note,"
@@ -90,11 +95,16 @@ class PersistentMemoryTests(unittest.TestCase):
                         "INSERT INTO check_receipts(scope,task,invocation,kind,label,result,snapshot,exit_code,finished,reason) VALUES "
                         "('*','retry-task','inv-1','tests','pytest','passed','snap-1',0,1700000040,'ok')"
                     )
+                    if start_version == 6:
+                        legacy.execute("UPDATE nodes SET labels=?", ('["retry"]',))
                     legacy.commit()
 
                 with closing(db.connect(root)) as upgraded:
                     self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
                     self.assertEqual(upgraded.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                    labels = upgraded.execute("SELECT labels FROM nodes WHERE slug='auth:retry'").fetchone()[0]
+                    self.assertEqual(json.loads(labels), ["retry"] if start_version == 6 else [])
+                    self.assertEqual(upgraded.execute("SELECT count(*) FROM memory_embeddings").fetchone()[0], 0)
                     self.assertEqual(upgraded.execute("SELECT count(*) FROM nodes WHERE slug='auth:retry'").fetchone()[0], 1)
                     self.assertEqual(upgraded.execute("SELECT count(*) FROM aliases WHERE phrase='retry backoff'").fetchone()[0], 1)
                     self.assertEqual(upgraded.execute("SELECT count(*) FROM sessions WHERE session_id='leg-s1'").fetchone()[0], 1)

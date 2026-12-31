@@ -339,7 +339,8 @@ class KGEEndToEnd(unittest.TestCase):
         self.assertEqual(messages[1]["protocolVersion"], "2025-11-25")
         self.assertEqual({tool["name"] for tool in messages[2]["tools"]}, {
             "kge_expand", "kge_expand_many", "kge_pin", "kge_link", "kge_learn_alias", "kge_session_close",
-            "kge_recall", "kge_get", "kge_compress_session", "kge_alias", "kge_graph_query",
+            "kge_recall", "kge_get", "kge_save", "kge_label", "kge_labels", "kge_reindex",
+            "kge_semantic_status", "kge_compress_session", "kge_alias", "kge_graph_query",
             "kge_work_save", "kge_work_resume", "kge_check_status",
             "kge_sessions", "kge_session_search", "kge_session_get", "kge_session_resume",
             "kge_session_expand", "kge_session_timeline", "kge_memory_history", "kge_memory_health",

@@ -385,10 +385,20 @@ class UpgradeTests(unittest.TestCase):
                 {"source": "vitest", "target": "target", "relation": "calls"},
                 {"source": "gotest", "target": "target", "relation": "calls"},
                 {"target": "target", "relation": "calls"},
+                {"source": "target", "target": "target", "relation": "calls"},
+                {"source": "removed", "target": "target", "relation": "calls"},
+                {"source": "vitest", "target": "target", "relation": "calls"},
+                {"source": "vitest", "target": "target", "relation": 1},
+                None,
             ],
         }))
         counts = import_hints.import_graphify(self.cx, export, self.root, source_id="edges")
         self.assertEqual((counts["nodes"], counts["edges"]), (5, 2))
+        self.assertEqual(counts["skipped_edges"], 6)
+        self.assertEqual(counts["skipped_edge_reasons"], {
+            "invalid_endpoint": 1, "self_loop": 1, "missing_endpoint": 1,
+            "duplicate": 1, "invalid_relation": 1, "invalid_edge": 1,
+        })
         tests = mcp_server.call_tool(self.cx, self.root, "kge_graph_query", {
             "symbol": "calculate_tax", "kind": "tests", "depth": 2,
         })

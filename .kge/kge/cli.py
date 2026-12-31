@@ -5,7 +5,8 @@ from pathlib import Path
 import sys
 import time
 
-if not __package__:
+_source_script = not __package__
+if _source_script:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "kge"
 
@@ -14,7 +15,7 @@ _self_resolved = Path(__file__).resolve()
 _self_parts = {part.casefold() for part in _self_resolved.parts}
 _is_pkg = ("site-packages" in _self_parts or "dist-packages" in _self_parts
            or len(_self_resolved.parents) < 2 or _self_resolved.parents[1].name != ".kge")
-if (not _is_pkg and __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("hook-")
+if (_source_script and not _is_pkg and __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1].startswith("hook-")
         and sys.argv[1] != "hook-yaml"):
     _root = _self_resolved.parents[2]
     if (_root / ".kge" / "hook.sock").is_socket():
@@ -29,31 +30,25 @@ if (not _is_pkg and __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1
                 _client.close()
                 print(f"KGE: {_error}", file=sys.stderr)
                 raise SystemExit(1)
-            try:
-                _wire = json.dumps([sys.argv[1], 280, None, _event]).encode()
-                if len(_wire) < daemon.MAX_REQUEST:
-                    _answer = daemon.request(_client, _wire)
-                    if not isinstance(_answer, dict) or "error" in _answer or "result" not in _answer:
-                        raise ValueError("Invalid daemon response")
+            if _answer := daemon.forward(_client, sys.argv[1], 280, None, _event):
+                if _answer.get("memory_applied"):
+                    _result = _answer["result"]
+                else:
                     from . import hook_memory
 
                     _result = hook_memory.finish(
                         sys.argv[1], _root, _event, _answer["result"], 280, None,
                         retry_accepted=bool(_answer.get("retry_accepted")),
                     )
-                    print(json.dumps(_result, ensure_ascii=False))
-                    raise SystemExit(0)
-            except (OSError, ValueError, TypeError):
-                pass
-            finally:
-                _client.close()
+                print(json.dumps(_result, ensure_ascii=False))
+                raise SystemExit(0)
 
 from contextlib import closing, nullcontext
 import re
 import shlex
 import sqlite3
 
-from . import db, graph, packer, verifier
+from . import db, graph, packer, project, verifier
 
 PATCH_PATH = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
 TEST_PATH = db.TEST_PATH
@@ -138,7 +133,7 @@ def pre_prompt(cx, root, event, cap, window, start):
                 state["shadow"] = compiler.shadow_phrases(prompt)
                 if state["shadow"]:
                     state["shadow_files"] = verifier.shadow_snapshot(cx, root, scope)
-        active = graph.activate(cx, root, keywords, deadline=start + graph.LOOKUP_SECONDS, scope=scope)
+        active = graph.activate(cx, root, keywords, scope=scope)
         if not replay:
             outputs = tuple(dict.fromkeys(
                 (*outputs, *(token for slug in keywords for token in graph.inherit(cx, slug, scope)),
@@ -151,7 +146,8 @@ def pre_prompt(cx, root, event, cap, window, start):
         seen = cache.get("seen", {})
         anchors = index_anchors(cx, cache, scope)
         risk = (bool(outputs) or any(node.stale or node.kind == "dead_end" or node.slug.startswith("hint:")
-                                     for node in active)
+                                     or (node.slug in keywords and node.kind in ("decision", "invariant")
+                                         and (node.ok_note or node.fail_note)) for node in active)
                 or bool(verifier.error_signature(prompt)[0]) or cache.get("failed", False))
         emitted = {}
         packet = packer.pack(anchors, keywords, outputs, active, token_cap=cap, context_window=window,
@@ -213,23 +209,34 @@ def safe_runner(command):
     return args, bool(tail_cmd)
 
 
+def kge_launcher_size(args):
+    if args and Path(args[0]).name.casefold() in ("kge", "kge.exe"):
+        return 1
+    if len(args) >= 2 and PYTHON.fullmatch(Path(args[0]).name):
+        if Path(args[1]).parts[-3:] == (".kge", "kge", "cli.py"):
+            return 2
+        if args[1:3] == ["-m", "kge.cli"]:
+            return 3
+    return 0
+
+
 def wrapped_runner(args):
-    return (len(args) >= 5 and PYTHON.fullmatch(Path(args[0]).name)
-            and Path(args[1]).parts[-3:] == (".kge", "kge", "cli.py") and args[2:4] == ["check", "--"])
+    size = kge_launcher_size(args)
+    return bool(size and args[size:size + 2] == ["check", "--"] and len(args) > size + 2)
 
 
 def verified_runner(args):
-    return (len(args) >= 5 and PYTHON.fullmatch(Path(args[0]).name)
-            and Path(args[1]).parts[-3:] == (".kge", "kge", "cli.py") and args[2] == "verify" and "--" in args[3:])
+    size = kge_launcher_size(args)
+    return bool(size and args[size:size + 1] == ["verify"] and "--" in args[size + 1:])
 
 
 def runner_checks(args):
     if not args:
         return ()
     if wrapped_runner(args):
-        args = args[4:]
+        args = args[kge_launcher_size(args) + 2:]
     elif verified_runner(args):
-        args = args[args.index("--", 3) + 1:]
+        args = args[args.index("--", kge_launcher_size(args) + 1) + 1:]
     if not args:
         return ()
     if any(arg in ("-h", "-V") or arg.split("=", 1)[0].lower() in NON_EXECUTION_FLAGS for arg in args[1:]):
@@ -469,17 +476,22 @@ def has_current_receipt(cx, root, event, args, snapshot):
 
     from . import verification
 
-    separator = args.index("--", 3)
+    launcher_size = kge_launcher_size(args)
+    separator = args.index("--", launcher_size + 1)
     parser = verification_parser("verify", for_hook=True)
     try:
-        options, unknown = parser.parse_known_args(args[3:separator])
+        options, unknown = parser.parse_known_args(args[launcher_size + 1:separator])
         tool_input = event.get("tool_input", {})
         cwd = (root / (tool_input.get("workdir") or event.get("cwd") or ".")).resolve()
         command = tool_command(event)
         if match := re.match(r"\s*cd\s+([A-Za-z0-9_./-]+)\s+&&", command):
             cwd /= match[1]
-        installed_root = (cwd / args[1]).resolve().parents[2]
-        check_root = (cwd / options.root).resolve() if options.root is not None else installed_root
+        if options.root is not None:
+            check_root = (cwd / options.root).resolve()
+        elif launcher_size == 2:
+            check_root = (cwd / args[1]).resolve().parents[2]
+        else:
+            check_root = project.git_root(cwd)
         if unknown or check_root != root:
             return False
         receipt = verification.lookup(cx, root, db.work_scope(root), args[separator + 1:],
@@ -787,9 +799,9 @@ def history_main(command, arguments):
         parser.add_argument("--no-yaml", action="store_true")
 
     args = parser.parse_intermixed_args(arguments)
-    root = args.root.resolve() if args.root is not None else _default_root()
     exit_code = 0
     try:
+        root = args.root.resolve() if args.root is not None else _default_root()
         if command == "backup":
             from . import backup
 
@@ -819,9 +831,9 @@ def history_main(command, arguments):
                     return 1
             result = backup.restore_backup(root, args.target, dry_run=args.dry_run, confirm=not args.dry_run)
         elif command == "doctor":
-            from . import backup
+            from . import backup, onboarding
 
-            result = backup.doctor(root)
+            result = {**onboarding.doctor(root), **backup.doctor(root)}
         elif command == "session-delete":
             from . import backup, sessions
 
@@ -910,26 +922,30 @@ def history_main(command, arguments):
 
 
 def _default_root(cwd=None):
-    if not db.is_installed_package():
+    if _source_script and not db.is_installed_package():
         return db.ROOT
-    candidate = db.default_root(cwd)
-    import subprocess
+    from . import project
 
-    try:
-        top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=candidate, capture_output=True, text=True, timeout=2, check=False,
-        )
-        if top.returncode == 0 and top.stdout.strip():
-            return Path(top.stdout.strip()).resolve()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return candidate
+    return project.git_root(cwd)
 
 
 def main():
     start = time.monotonic()
-    if len(sys.argv) > 1 and (sys.argv[1].startswith("kge_") or sys.argv[1] == "hook-yaml"):
+    if sys.platform == "win32":
+        sys.stdin.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8")
+    if sys.argv[1:] == ["--version"]:
+        from . import __version__
+
+        print(f"kge {__version__}")
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "setup":
+        from . import onboarding
+
+        return onboarding.main(sys.argv[1:], source_root=db.ROOT if _source_script and not _is_pkg else None)
+    if len(sys.argv) > 1 and (sys.argv[1].startswith("kge_") or sys.argv[1] in (
+        "hook-yaml", "save", "show", "label", "labels", "reindex", "semantic-status"
+    )):
         return yaml_main()
     if len(sys.argv) > 1 and sys.argv[1] in ("verify", "check-status"):
         return verification_main()
@@ -948,10 +964,14 @@ def main():
         print(f"\n{CHECK_STATUS}{result}", flush=True)
         return result if result >= 0 else 128 - result
     if len(sys.argv) == 2 and sys.argv[1] in (*HOOKS, "stats", "cochange"):
-        return run(sys.argv[1], None if sys.argv[1] in HOOKS else _default_root(),
-                   packer.DEFAULT_CAP, None, start)
-    if sys.argv[1:] == ["daemon"]:
-        return daemon_main(_default_root(), 600)
+        root = None
+        if sys.argv[1] not in HOOKS:
+            try:
+                root = _default_root()
+            except (OSError, ValueError) as error:
+                print(f"KGE: {error}", file=sys.stderr)
+                return 1
+        return run(sys.argv[1], root, packer.DEFAULT_CAP, None, start)
     hist_cmd, hist_args = _find_history_command(sys.argv[1:])
     if hist_cmd is not None:
         return history_main(hist_cmd, hist_args)
@@ -974,7 +994,10 @@ def main():
     parser.add_argument("--pending", action="append")
     parser.add_argument("--ref", action="append")
     args = parser.parse_intermixed_args()
-    root = args.root.resolve() if args.root is not None else _default_root()
+    try:
+        root = args.root.resolve() if args.root is not None else _default_root()
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"KGE: {error}\n")
     if args.command == "daemon":
         return daemon_main(root, args.idle_seconds)
     if args.command in ("work-save", "work-resume"):
@@ -1099,8 +1122,9 @@ def verification_main():
         return 1
 
 
-def yaml_main():
+def yaml_main(default_root=None):
     import argparse
+    import difflib
 
     try:
         from . import recall, tools
@@ -1117,17 +1141,44 @@ def yaml_main():
 
     commands = argparse.ArgumentParser(description="KGE YAML memory tools")
     subcommands = commands.add_subparsers(dest="command", required=True)
-    for command in (*tools.YAML_TOOLS, "hook-yaml"):
+    all_cmds = (
+        *tools.YAML_TOOLS, "hook-yaml", "save", "show", "label", "labels", "reindex", "semantic-status"
+    )
+    for command in dict.fromkeys(all_cmds):
         parser = subcommands.add_parser(command)
-        parser.add_argument("--root", type=Path, default=None)
+        parser.add_argument("--root", type=Path, default=default_root)
         if command == "kge_recall":
             parser.add_argument("prompt")
             parser.add_argument("--max-tokens", type=int, default=recall.DEFAULT_BUDGET)
-        elif command == "kge_get":
+            parser.add_argument("--label", dest="labels", action="append", help="Filter by label (repeatable or comma-separated)")
+            parser.add_argument("--match-all", action="store_true", help="Require all specified labels")
+        elif command in ("kge_get", "show"):
             parser.add_argument("keyword")
+        elif command in ("kge_save", "save"):
+            parser.add_argument("keyword")
+            parser.add_argument("--ok", default="")
+            parser.add_argument("--fail", default="")
+            parser.add_argument("--where", default="")
+            parser.add_argument("--label", dest="labels", action="append", help="Label slug (repeatable or comma-separated)")
+            parser.add_argument("--alias", dest="aliases", action="append", help="Alias phrase (repeatable)")
+            parser.add_argument("--kind", help="Core kind label (invariant, decision, dead-end, gotcha)")
+            parser.add_argument("--replace-labels", action="store_true")
+            parser.add_argument("--score", type=float, default=0.85)
+        elif command in ("kge_label", "label"):
+            parser.add_argument("keyword")
+            parser.add_argument("action", choices=("add", "rm", "set"))
+            parser.add_argument("values", nargs="*", help="Label slugs")
+        elif command in ("kge_labels", "labels", "kge_semantic_status", "semantic-status"):
+            pass
+        elif command in ("kge_reindex", "reindex"):
+            parser.add_argument("--backend", choices=("auto", "fastembed", "ollama", "openai", "none"))
+            parser.add_argument("--model")
+            parser.add_argument("--no-download", action="store_true")
         elif command == "kge_compress_session":
             parser.add_argument("session_id")
             parser.add_argument("source_path_or_text", help="File path, literal text, or - for stdin")
+            parser.add_argument("--keyword", help="Override primary keyword slug")
+            parser.add_argument("--label", dest="labels", action="append", help="Explicit label slug(s)")
         elif command == "kge_link":
             parser.add_argument("src")
             parser.add_argument("dst")
@@ -1139,20 +1190,70 @@ def yaml_main():
             parser.add_argument("event", choices=("SessionStart", "UserPromptSubmit", "Stop"))
     options = vars(commands.parse_args())
     root = options.pop("root")
-    root = root.resolve() if root is not None else _default_root()
     command = options.pop("command")
-    client = tools.for_root(root)
     try:
+        client = tools.for_root(root.resolve() if root is not None else _default_root())
         if command == "hook-yaml":
             result = client.hook(json.load(sys.stdin), options["event"])
+        elif command == "show":
+            result = client.kge_get(options["keyword"])
+            if not result:
+                memory = client._all_memory()
+                query = options["keyword"].casefold().strip().removeprefix("#")
+                candidates = set(memory["keywords"]) | set(memory["aliases"])
+                database = client.root / ".kge" / "memory.sqlite"
+                if database.is_file() and not database.is_symlink():
+                    try:
+                        with closing(client._connect_readonly(database)) as cx:
+                            candidates.update(
+                                row["slug"] for row in cx.execute("SELECT slug FROM nodes WHERE slug NOT LIKE 'hint:%'")
+                            )
+                    except sqlite3.Error:
+                        pass
+                suggestions = difflib.get_close_matches(query, sorted(candidates), n=3, cutoff=0.4)
+                hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+                print(f"KGE: Unknown keyword {options['keyword']!r}.{hint}", file=sys.stderr)
+                return 1
+        elif command in ("save", "kge_save"):
+            result = client.kge_save(
+                options["keyword"],
+                ok=options["ok"],
+                fail=options["fail"],
+                where=options["where"],
+                labels_list=options["labels"],
+                aliases=options["aliases"],
+                kind=options["kind"],
+                replace_labels=options["replace_labels"],
+                score=options["score"],
+            )
+        elif command in ("label", "kge_label"):
+            result = client.kge_label(options["keyword"], options["action"], options["values"])
+        elif command in ("labels", "kge_labels"):
+            result = client.kge_labels()
+        elif command in ("reindex", "kge_reindex"):
+            result = client.kge_reindex(
+                backend=options["backend"],
+                model=options["model"],
+                allow_download=not options["no_download"],
+            )
+        elif command in ("semantic-status", "kge_semantic_status"):
+            result = client.kge_semantic_status()
+        elif command == "kge_compress_session" and options.get("source_path_or_text") == "-":
+            result = client.compress_stream(
+                options["session_id"], sys.stdin.buffer,
+                keyword=options["keyword"], labels=options["labels"],
+            )
+        elif command == "kge_recall":
+            result = client.kge_recall(
+                options["prompt"],
+                options["max_tokens"],
+                labels=options["labels"],
+                match_all=options["match_all"],
+                allow_semantic_load=True,
+            )
         else:
-            if options.get("source_path_or_text") == "-":
-                raw = sys.stdin.buffer.read(tools.MAX_SOURCE_BYTES + 1)
-                if len(raw) > tools.MAX_SOURCE_BYTES:
-                    raise ValueError(f"Source text exceeds {tools.MAX_SOURCE_BYTES} byte limit")
-                options["source_path_or_text"] = raw.decode("utf-8", errors="replace")
             result = getattr(client, command)(**options)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, sqlite3.Error, RuntimeError) as error:
         if command != "hook-yaml":
             print(f"KGE: {error}", file=sys.stderr)
             return 1
@@ -1164,20 +1265,41 @@ def yaml_main():
 
 def daemon_main(root, idle):
     import signal
-    from . import daemon
+    from . import daemon, hook_memory
 
     def shutdown(signum, frame):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, shutdown)
     accepted = []
+    applied = []
     try:
         with closing(db.connect(root)) as cx:
+            # Pre-warm a cached local embedding model only when embeddings are actually indexed.
+            try:
+                has_embeddings = cx.execute("SELECT 1 FROM memory_embeddings LIMIT 1").fetchone()
+                if has_embeddings:
+                    from . import embeddings
+
+                    embeddings.get_backend(root, allow_download=False, allow_load=True)
+            except (OSError, ValueError, RuntimeError, ImportError, sqlite3.Error):
+                pass
             def handle(command, cap, window, start, event):
                 accepted.clear()
-                return execute(command, root, cap, window, start, event, connection=cx, accepted=accepted)
+                applied.clear()
+                result = execute(command, root, cap, window, start, event, connection=cx, accepted=accepted)
+                result = hook_memory.finish(
+                    command, root, event, result, cap, window,
+                    retry_accepted=bool(accepted), warm_semantic=True,
+                )
+                applied.append(True)
+                return result
 
-            daemon.serve(root, idle, HOOKS, handle, retry_accepted=lambda: bool(accepted))
+            daemon.serve(
+                root, idle, HOOKS, handle,
+                retry_accepted=lambda: bool(accepted),
+                memory_applied=lambda: bool(applied),
+            )
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, sqlite3.Error) as error:

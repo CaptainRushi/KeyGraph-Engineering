@@ -417,7 +417,36 @@ def _capture_hook_event(command, root_path: Path, event: dict, result, *, retry_
                 )
 
 
-def finish(command, root, event, result, cap, window, *, retry_accepted=False):
+def _with_session_memory(client, prompt, packet, cap, *, warm_semantic=False):
+    from . import packer, recall
+
+    lines = packet.splitlines()
+    # Output directives and the first matched SQLite note survive competition with YAML.
+    required = [line for line in lines if line.startswith("[OUT]")]
+    pin = next((line for line in lines if line.startswith("#") and not line.startswith("#hint:")
+                and (" ok:" in line or " fail:" in line)), None)
+    if pin and packer.est_tokens(pin) <= cap // 3:
+        required.extend(("[MEM]", pin))
+    label = "[SESSION MEMORY]"
+    budget = min(recall.DEFAULT_BUDGET, cap - packer.est_tokens("\n".join((*required, label))) - 1)
+    if budget < 1:
+        return packet
+    memory = client.kge_recall(prompt, budget, include_pins=False, allow_semantic_load=warm_semantic)
+    if not memory or memory == "{}":
+        return packet
+    tail = [label, memory]
+    kept = set(required)
+    for line in lines:
+        if line in kept or "#hint:" in line or line == "[MEM]":
+            continue
+        selected = [entry for entry in lines if entry in kept or entry == line]
+        if packer.est_tokens("\n".join((*selected, *tail))) <= cap:
+            kept.add(line)
+    result = "\n".join((*(line for line in lines if line in kept), *tail))
+    return result if packer.est_tokens(result) <= cap else packet
+
+
+def finish(command, root, event, result, cap, window, *, retry_accepted=False, warm_semantic=False):
     if command not in _HOOK_COMMANDS or not isinstance(event, dict):
         return result
     root_path = Path(root)
@@ -427,7 +456,9 @@ def finish(command, root, event, result, cap, window, *, retry_accepted=False):
     except (OSError, ValueError, TypeError, sqlite3.Error) as error:
         capture.record_capture_failure(None, root_path, _valid_session_id(event), command, error)
 
-    prompt = command == "hook-pre-prompt" and (root_path / ".kge" / "memory.yaml").is_file()
+    prompt = command == "hook-pre-prompt" and any(
+        (root_path / ".kge" / name).is_file() for name in ("memory.yaml", "archive.yaml")
+    )
     yaml_capture = (
         command == "hook-stop" and not result and event.get("session_id")
         and (event.get("last_assistant_message") or event.get("transcript_path"))
@@ -435,7 +466,7 @@ def finish(command, root, event, result, cap, window, *, retry_accepted=False):
     if not prompt and not yaml_capture:
         return result
     try:
-        from . import packer, recall, tools
+        from . import tools
     except ModuleNotFoundError as error:
         if error.name != "yaml":
             raise
@@ -449,19 +480,11 @@ def finish(command, root, event, result, cap, window, *, retry_accepted=False):
             client.hook(stop_event, "Stop", lock_timeout=0.25)
         if prompt:
             response = result["hookSpecificOutput"]
-            packet = response["additionalContext"]
             cap = min(cap, int(window * 0.15)) if window is not None else cap
-            heading = packet + "\n[SESSION MEMORY]\n" if packet else "[SESSION MEMORY]\n"
-            budget = min(recall.DEFAULT_BUDGET, cap - packer.est_tokens(heading))
-            if budget > 0:
-                prompt_text = event.get("prompt") or ""
-                memory = client.kge_recall(prompt_text, budget, include_pins=False)
-                overflow = packer.est_tokens(heading + memory) - cap if memory and memory != "{}" else 0
-                if overflow > 0 and budget - overflow > 0:
-                    budget -= overflow
-                    memory = client.kge_recall(prompt_text, budget, include_pins=False)
-                if memory and memory != "{}" and packer.est_tokens(heading + memory) <= cap:
-                    response["additionalContext"] = heading + memory
+            response["additionalContext"] = _with_session_memory(
+                client, event.get("prompt") or "", response["additionalContext"], cap,
+                warm_semantic=warm_semantic,
+            )
     except (OSError, ValueError) as error:
         print(f"KGE: session memory unavailable: {error}", file=sys.stderr)
     return result

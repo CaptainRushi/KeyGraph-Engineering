@@ -30,7 +30,7 @@ def default_root(cwd=None):
     return ROOT
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 ANCHOR_LIMIT = 40
 MAX_ALIAS_CHARS = 120
 KINDS = ("invariant", "decision", "dead_end", "file_log")
@@ -202,7 +202,18 @@ CREATE INDEX check_recent ON check_receipts(scope,task,finished);
 """
 
 
-MIGRATION_6 = ""
+MIGRATION_8 = """
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+    source TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    text_hash TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (source, item_key, model_id)
+);
+"""
 
 MIGRATION_7 = """
 CREATE TABLE session_records (
@@ -459,12 +470,13 @@ def migrate(cx):
         if version == 4:
             run_sql(cx, MIGRATION_5)
             version = 5
-        if version == 5:
-            if MIGRATION_6.strip():
-                run_sql(cx, MIGRATION_6)
-            version = 6
-        if version == 6:
+        if version in (5, 6):
             run_sql(cx, MIGRATION_7)
+            version = 7
+        if version == 7:
+            if not any(row[1] == "labels" for row in cx.execute("PRAGMA table_info(nodes)")):
+                cx.execute("ALTER TABLE nodes ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'")
+            run_sql(cx, MIGRATION_8)
             cx.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version != SCHEMA_VERSION:
             raise sqlite3.DatabaseError(f"Unsupported KGE database schema version {version}")

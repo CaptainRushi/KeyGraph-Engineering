@@ -48,10 +48,23 @@ def request(client, wire):
         return json.loads(response)
 
 
-def serve(root, idle, hooks, execute, *, retry_accepted=None):
+def forward(client, command, cap, window, event):
+    with closing(client):
+        try:
+            wire = json.dumps([command, cap, window, event]).encode()
+            if len(wire) < MAX_REQUEST:
+                answer = request(client, wire)
+                if isinstance(answer, dict) and "error" not in answer and "result" in answer:
+                    return answer
+        except (OSError, ValueError, TypeError):
+            pass
+    return None
+
+
+def serve(root, idle, hooks, execute, *, retry_accepted=None, memory_applied=None):
     import sqlite3
 
-    if not hasattr(socket, "AF_UNIX"):
+    if os.name != "posix" or not hasattr(socket, "AF_UNIX"):
         raise ValueError("Unix sockets are unavailable")
     if idle <= 0:
         raise ValueError("Idle timeout must be positive")
@@ -99,6 +112,8 @@ def serve(root, idle, hooks, execute, *, retry_accepted=None):
                         response = {"result": result}
                         if retry_accepted is not None and retry_accepted():
                             response["retry_accepted"] = True
+                        if memory_applied is not None and memory_applied():
+                            response["memory_applied"] = True
                     except (ValueError, OSError, TypeError, sqlite3.Error) as error:
                         response = {"error": str(error)}
                     try:
