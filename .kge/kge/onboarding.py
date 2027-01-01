@@ -21,14 +21,15 @@ CLIENTS = (
 AGENT_INSTRUCTIONS = (
     'When the user says "use KGE for this project", call kge_init once for this worktree. '
     'Call kge_recall with the task before starting work. Before finishing substantive work, '
-    'call kge_compress_session with a session_id and short Decision: or Failure: facts in '
-    'source_path_or_text. Include verified file anchors. Omit secrets, private reasoning, '
+    'call kge_compress_session with short Decision: or Failure: facts in '
+    'source_path_or_text. Use the host session_id if available or omit it for automatic grouping. '
+    'Include verified file anchors. Omit secrets, private reasoning, '
     'raw prompts, transcripts and terminal output. Check the saved keyword count and warnings.'
 )
 RULES_BLOCK = """## KGE memory
 
 - When asked to use KGE for this project, call `kge_init` (CLI fallback `kge init`) in the current Git worktree.
-- Before finishing substantive work, call `kge_compress_session` with a session ID and short `Decision:` or `Failure:` facts. Check the saved keyword count and warnings. Omit secrets, private reasoning, prompts, transcripts and terminal output.
+- Before finishing substantive work, call `kge_compress_session` with short `Decision:` or `Failure:` facts. Check the saved keyword count and warnings. Omit secrets, private reasoning, prompts, transcripts and terminal output.
 - Call `kge_recall` automatically when a prompt mentions saved keywords (`#keyword`, bare slugs, or aliases) or before editing an unfamiliar area.
 - Filter by category with `label:security`, `label:billing`, etc. (or `--label` on the CLI) when narrowing results.
 - Re-read any file flagged `stale: true` before trusting historical notes; `shifted: true` shows the relocated line.
@@ -149,6 +150,8 @@ def initialize(root, *, index=False, only_missing=False):
     }
     with closing(db.connect(root)) as cx:
         if index:
+            primary = project.primary_worktree(root)
+            result["shared_memory_root"] = str(primary) if primary else None
             result.update(_index_project(cx, root))
             result["instructions"] = AGENT_INSTRUCTIONS
     return result

@@ -42,3 +42,29 @@ def resolve(explicit=None):
     if not root.is_dir():
         raise ValueError(f"Project directory does not exist: {root}")
     return root
+
+
+def primary_worktree(root):
+    """Find the primary checkout only for a registered linked Git worktree."""
+    root = Path(root).resolve()
+    marker = root / ".git"
+    if os.environ.get("KGE_SHARED_MEMORY", "1").lower() in ("0", "false", "off"):
+        return None
+    if not marker.is_file() or marker.is_symlink():
+        return None
+    try:
+        listing = git_output(root, "worktree", "list", "--porcelain", "-z")
+        paths = [Path(field[9:]).resolve() for field in listing.split("\0") if field.startswith("worktree ")]
+        if not paths or root not in paths[1:]:
+            return None
+        primary = paths[0]
+        common = (root / git_output(root, "rev-parse", "--git-common-dir")).resolve()
+        # A bare repository has no primary checkout. Never infer a sibling
+        # directory from a branch name, path convention or project config.
+        if not (primary / ".git").exists() or git_root(primary) != primary:
+            return None
+        if (primary / git_output(primary, "rev-parse", "--git-common-dir")).resolve() != common:
+            return None
+        return primary
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None

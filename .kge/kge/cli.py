@@ -1171,6 +1171,7 @@ def yaml_main(default_root=None):
         elif command in ("kge_save", "save"):
             parser.add_argument("keyword")
             parser.add_argument("--ok", default="")
+            parser.add_argument("--session-id", help="Group saved notes in a persistent session")
             parser.add_argument("--fail", default="")
             parser.add_argument("--where", default="")
             parser.add_argument("--label", dest="labels", action="append", help="Label slug (repeatable or comma-separated)")
@@ -1233,8 +1234,14 @@ def yaml_main(default_root=None):
                 print(f"KGE: Unknown keyword {options['keyword']!r}.{hint}", file=sys.stderr)
                 return 1
         elif command in ("save", "kge_save"):
+            from . import sessions
+
+            sid = options["session_id"]
+            if sid is None:
+                sid = sessions._new_session_id()
             result = client.kge_save(
                 options["keyword"],
+                session_id=sid,
                 ok=options["ok"],
                 fail=options["fail"],
                 where=options["where"],
@@ -1244,6 +1251,8 @@ def yaml_main(default_root=None):
                 replace_labels=options["replace_labels"],
                 score=options["score"],
             )
+            if options["session_id"] is None:
+                sessions.finish_automatic(client.root, sid)
         elif command in ("label", "kge_label"):
             result = client.kge_label(options["keyword"], options["action"], options["values"])
         elif command in ("labels", "kge_labels"):

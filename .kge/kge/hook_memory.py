@@ -1,6 +1,7 @@
 """Add persistent SQLite event capture and optional YAML session memory to lifecycle hooks."""
 
 from contextlib import closing
+import json
 from pathlib import Path
 import re
 import shlex
@@ -236,6 +237,32 @@ def _extract_stop_notes(message: str):
     return decisions, dead_ends
 
 
+def _turn_progress(cx, session_id, root):
+    """Summarize only observed edits and checks since this turn began."""
+    files = []
+    checks = {}
+    for row in cx.execute("""
+        SELECT event_type,related_files,payload FROM session_events
+        WHERE session_id=? AND scope=? ORDER BY timestamp DESC, rowid DESC LIMIT 32
+    """, (session_id, db.work_scope(root))):
+        kind = row["event_type"]
+        if kind in ("user_intent", "session_start", "session_stop"):
+            break
+        if kind == "file_edit":
+            for path in json.loads(row["related_files"]):
+                if (len(files) < 5 and path not in files and re.fullmatch(r"[\w./-]{1,120}", path)
+                        and not capture.is_sensitive_file(path)):
+                    files.append(path)
+        if kind == "command_check":
+            status = json.loads(row["payload"]).get("checks", {})
+            for check in ("tests", "typecheck"):
+                if status.get(check) in ("passed", "failed"):
+                    checks.setdefault(check, status[check])
+    parts = ["Edited " + ", ".join(files)] if files else []
+    parts.extend(f"{name} {status}" for name, status in checks.items())
+    return ". ".join(parts)
+
+
 def _capture_hook_event(command, root_path: Path, event: dict, result, *, retry_accepted: bool = False):
     session_id = _valid_session_id(event)
     if not session_id:
@@ -371,6 +398,7 @@ def _capture_hook_event(command, root_path: Path, event: dict, result, *, retry_
             return
 
         if command == "hook-stop":
+            progress = _turn_progress(cx, session_id, root_path)
             message = event.get("last_assistant_message") or ""
             incomplete = bool(isinstance(result, dict) and result.get("systemMessage"))
             preview, _ = capture.scrub_text(message, limit=_MAX_STOP_SUMMARY_CHARS)
@@ -388,7 +416,7 @@ def _capture_hook_event(command, root_path: Path, event: dict, result, *, retry_
                 },
                 agent=agent,
                 turn_id=turn_id,
-                durable=True,
+                durable=True, auto_backup=False,
             )
             if incomplete:
                 with capture._durable_write(cx, durable=True):
@@ -404,7 +432,7 @@ def _capture_hook_event(command, root_path: Path, event: dict, result, *, retry_
                     payload={"source": "stop_summary", "index": idx},
                     agent=agent,
                     turn_id=turn_id,
-                    durable=True,
+                    durable=True, auto_backup=False,
                 )
             for idx, note in enumerate(dead_ends):
                 capture.record_event(
@@ -413,8 +441,9 @@ def _capture_hook_event(command, root_path: Path, event: dict, result, *, retry_
                     payload={"source": "stop_summary", "index": idx},
                     agent=agent,
                     turn_id=turn_id,
-                    durable=True,
+                    durable=True, auto_backup=False,
                 )
+            return progress
 
 
 def _with_session_memory(client, prompt, packet, cap, *, warm_semantic=False):
@@ -451,17 +480,27 @@ def finish(command, root, event, result, cap, window, *, retry_accepted=False, w
         return result
     root_path = Path(root)
 
+    progress = None
     try:
-        _capture_hook_event(command, root_path, event, result, retry_accepted=retry_accepted)
+        progress = _capture_hook_event(command, root_path, event, result, retry_accepted=retry_accepted)
     except (OSError, ValueError, TypeError, sqlite3.Error) as error:
         capture.record_capture_failure(None, root_path, _valid_session_id(event), command, error)
 
+    try:
+        return _apply_yaml(command, root_path, event, result, cap, window, retry_accepted, warm_semantic, progress)
+    finally:
+        if progress is not None:
+            # Snapshot an accepted Stop after both SQLite and YAML have been updated.
+            capture._maybe_daily_backup(root_path)
+
+
+def _apply_yaml(command, root_path, event, result, cap, window, retry_accepted, warm_semantic, progress):
     prompt = command == "hook-pre-prompt" and any(
         (root_path / ".kge" / name).is_file() for name in ("memory.yaml", "archive.yaml")
     )
     yaml_capture = (
         command == "hook-stop" and not result and event.get("session_id")
-        and (event.get("last_assistant_message") or event.get("transcript_path"))
+        and (progress or event.get("last_assistant_message") or event.get("transcript_path"))
     )
     if not prompt and not yaml_capture:
         return result
@@ -477,7 +516,7 @@ def finish(command, root, event, result, cap, window, *, retry_accepted=False, w
         if yaml_capture:
             # Override stop_hook_active only when KGE itself accepted a retried contract turn.
             stop_event = {**event, "stop_hook_active": False} if retry_accepted else event
-            client.hook(stop_event, "Stop", lock_timeout=0.25)
+            client.hook(stop_event, "Stop", lock_timeout=0.25, progress=progress)
         if prompt:
             response = result["hookSpecificOutput"]
             cap = min(cap, int(window * 0.15)) if window is not None else cap

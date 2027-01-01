@@ -466,7 +466,14 @@ class Store:
     def load(self, *, archive=False):
         """Return a read-only-by-convention snapshot, reloaded after atomic replacement."""
         _check_directory(self.directory, self.root)
-        path = self.archive_path if archive else self.path
+        return self._snapshot(self.archive_path if archive else self.path)
+
+    def load_pair(self):
+        """Check the directory once for a hot and archived lookup."""
+        _check_directory(self.directory, self.root)
+        return self._snapshot(self.path), self._snapshot(self.archive_path)
+
+    def _snapshot(self, path):
         signature = _signature(path)
         cached = self._cache.get(path)
         if cached is None or signature != cached[0]:

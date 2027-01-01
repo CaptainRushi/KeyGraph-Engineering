@@ -114,6 +114,8 @@ def _prose(fact, root, text, *, request=False, plain=False, document=False):
             saw_noise = True
         if skip:
             continue
+        # Agents frequently report completed work in the first person.
+        line = re.sub(r"^(?:I|we)(?:['’]ve| have)? +", "", line, flags=re.I)
         cue = FACT.match(line)
         if (request and not saw_noise) or (
             not saw_noise and re.match(r"^(?:out|output rules?)\s*:", line, re.I)
