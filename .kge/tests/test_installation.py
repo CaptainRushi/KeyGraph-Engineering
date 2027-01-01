@@ -263,3 +263,130 @@ class InstallationTests(unittest.TestCase):
                 self.assertIn("'-m' 'kge.cli'", body)
                 self.assertIn(str(self.root).replace("'", "''"), body)
                 self.assertIn("exit $LASTEXITCODE", body)
+
+    def test_primary_notes_are_live_read_only_and_branch_data_is_local(self):
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.root, check=True)
+
+        git("add", "src/invoice.py")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "Initial")
+        tree = self.directory / "linked tree"
+        git("worktree", "add", "-q", "-b", "feature", str(tree))
+        self.cli("save", "rounding", "--ok", "Use cents", "--alias", "invoice amounts",
+                 "--where", "src/invoice.py:1", "--label", "billing", "--session-id", "primary-session")
+        self.cli("save", "personal", "--ok", "Only here", "--label", "private", "--alias", "local stuff")
+        self.cli("save", "progress", "--ok", "Last state", "--label", "worktree-only")
+        self.cli("work-save", "main-task", payload=json.dumps({"goal": "Main checkout only"}))
+        primary = self.root / ".kge" / "memory.yaml"
+        before = primary.read_bytes()
+        report = json.loads(self.cli("init", cwd=tree).stdout)
+        self.assertEqual(Path(report["shared_memory_root"]), self.root)
+        record = json.loads(self.cli("show", "invoice amounts", cwd=tree).stdout)
+        self.assertEqual(record["source"], "primary")
+        self.assertEqual(record["sessions"], {})
+        self.assertFalse(record["stale"])
+        (tree / "src" / "invoice.py").write_text("CENTS = 10\n", encoding="utf-8")
+        self.assertTrue(json.loads(self.cli("show", "rounding", cwd=tree).stdout)["stale"])
+        context = self.cli("kge_recall", "label:billing #rounding", cwd=tree).stdout
+        self.assertIn("Use cents", context)
+        self.assertNotIn("primary-session", context)
+        self.assertEqual(json.loads(self.cli("labels", cwd=tree).stdout)["total_keywords"], 1)
+        for key in ("personal", "local stuff", "progress"):
+            self.assertNotEqual(self.cli("show", key, cwd=tree, check=False).returncode, 0)
+        self.assertEqual(json.loads(self.cli("work-resume", "main-task", cwd=tree).stdout)["status"], "missing")
+        self.assertEqual(json.loads((tree / ".kge" / "memory.yaml").read_text())["keywords"], {})
+        self.env["KGE_SHARED_MEMORY"] = "0"
+        self.assertNotEqual(self.cli("show", "rounding", cwd=tree, check=False).returncode, 0)
+        self.env.pop("KGE_SHARED_MEMORY")
+        self.cli("save", "rounding", "--ok", "Feature only", cwd=tree)
+        self.assertEqual(json.loads(self.cli("show", "rounding", cwd=tree).stdout)["ok"], "Feature only")
+        self.assertEqual(primary.read_bytes(), before)
+        self.cli("save", "fresh", "--ok", "Later addition")
+        self.assertIn("Later addition", self.cli("show", "fresh", cwd=tree).stdout)
+
+    def test_mcp_auto_session_grouping_replay_and_explicit_ids(self):
+        def tool(name, **args):
+            return "tools/call", {"name": name, "arguments": args}
+
+        save = tool("kge_save", keyword="rounding", ok="Use integer cents")
+        init, first, repeat, second, other, bad = self.mcp(
+            tool("kge_init"), save, save,
+            tool("kge_compress_session", source_path_or_text="Decision: Preserve audit history.", keyword="audit"),
+            tool("kge_save", keyword="labels", session_id="existing", ok="Keep labels consistent"),
+            tool("kge_save", keyword="bad", ok="password=unsafe-value"),
+        )
+        sid = init["structuredContent"]["session_id"]
+        for reply in (first, repeat, second):
+            self.assertEqual(reply["structuredContent"]["session_id"], sid)
+        self.assertEqual(other["structuredContent"]["session_id"], "existing")
+        self.assertTrue(bad["isError"])
+        data = json.loads((self.root / ".kge" / "memory.yaml").read_text())
+        self.assertEqual(data["meta"]["turn_count"], 2)
+        self.assertEqual(set(data["sessions"][sid]["kws"]), {"rounding", "audit"})
+        self.assertNotIn("unsafe-value", json.dumps(data))
+        cx = sqlite3.connect(self.root / ".kge" / "memory.sqlite")
+        self.addCleanup(cx.close)
+        row = cx.execute("SELECT summary, status, event_count FROM session_records WHERE session_id=?", (sid,)).fetchone()
+        self.assertEqual(row, ("Preserve audit history.", "completed", 2))
+        self.assertEqual(cx.execute("SELECT count(*) FROM memory_revisions WHERE session_id=? AND event_id IS NOT NULL",
+                                    (sid,)).fetchone()[0], 2)
+        new, = self.mcp(tool("kge_save", keyword="other", ok="Separate session"))
+        self.assertNotEqual(new["structuredContent"]["session_id"], sid)
+
+    def test_mcp_checkpoints_keep_original_owner_across_connections(self):
+        def checkpoint(**args):
+            return "tools/call", {"name": "kge_work_save", "arguments": {"task": "open-work", **args}}
+
+        init, saved = self.mcp(("tools/call", {"name": "kge_init"}), checkpoint(goal="Retain progress"))
+        self.assertEqual(saved["structuredContent"]["revision"], 1)
+        sid = init["structuredContent"]["session_id"]
+        self.mcp(checkpoint(revision=1, next_step="Recheck progress"))
+        cx = sqlite3.connect(self.root / ".kge" / "memory.sqlite")
+        self.addCleanup(cx.close)
+        self.assertEqual(cx.execute("SELECT session_id,status FROM session_records").fetchall(), [(sid, "active")])
+        self.assertEqual(cx.execute("SELECT DISTINCT session_id FROM checkpoint_revisions").fetchall(), [(sid,)])
+
+    def test_stop_keeps_observed_progress_without_raw_tool_text(self):
+        base = {"session_id": "progress", "turn_id": "turn-1", "cwd": str(self.root)}
+        self.cli("hook-pre-prompt", payload=json.dumps(dict(base, prompt="Work on the invoice")))
+        self.cli("hook-post-tool", payload=json.dumps(dict(base, tool_name="apply_patch",
+                 tool_input={"patch": "*** Update File: src/invoice.py\n*** Update File: .env"},
+                 tool_response={"exit_code": 0, "output": "RAW_OUTPUT"})))
+        self.cli("hook-stop", payload=json.dumps(dict(base, last_assistant_message="Done.")))
+        path = self.root / ".kge" / "memory.yaml"
+        data = json.loads(path.read_text())
+        self.assertEqual(data["sessions"]["progress"]["delta"], "Edited src/invoice.py")
+        self.assertNotIn(".env", path.read_text())
+        self.assertNotIn("RAW_OUTPUT", path.read_text())
+        self.cli("hook-yaml", "Stop", payload=json.dumps({
+            "session_id": "one-more", "last_assistant_message": "I've fixed the invoice rounding."
+        }))
+        self.assertIn("fixed the invoice rounding", json.loads(path.read_text())["sessions"]["one-more"]["delta"])
+
+    def test_cli_save_persists_a_completed_session(self):
+        saved = json.loads(self.cli("save", "pricing", "--ok", "Use integer cents").stdout)
+        sid = saved["session_id"]
+        self.assertIn(sid, json.loads(self.cli("show", "pricing").stdout)["sessions"])
+        cx = sqlite3.connect(self.root / ".kge" / "memory.sqlite")
+        self.addCleanup(cx.close)
+        self.assertEqual(cx.execute("SELECT status FROM session_records WHERE session_id=?", (sid,)).fetchone(),
+                         ("completed",))
+
+    def test_acknowledged_mcp_save_survives_abrupt_exit(self):
+        request = {"jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": {
+            "name": "kge_save", "arguments": {"keyword": "retry", "ok": "Use bounded retries"}}}
+        with subprocess.Popen([sys.executable, "-m", "kge.mcp_server"], cwd=self.child, env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                proc.stdin.write(json.dumps(request) + "\n")
+                proc.stdin.flush()
+                result = json.loads(proc.stdout.readline())["result"]["structuredContent"]
+            finally:
+                proc.kill()
+                proc.wait(timeout=5)
+        sid = result["session_id"]
+        self.assertIn(sid, json.loads(self.cli("show", "retry").stdout)["sessions"])
+        cx = sqlite3.connect(self.root / ".kge" / "memory.sqlite")
+        self.addCleanup(cx.close)
+        self.assertEqual(cx.execute("SELECT summary FROM session_records WHERE session_id=?", (sid,)).fetchone(),
+                         ("Use bounded retries",))

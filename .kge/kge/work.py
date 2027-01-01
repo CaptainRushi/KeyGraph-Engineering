@@ -168,7 +168,7 @@ def _revision_to_dict(row):
 
 def save(cx, root, task, *, goal=None, progress=None, next_step=None, blockers=None,
          files=None, session_id=None, status=None, revision=None,
-         agent="", completed=None, failed_attempts=None, pending=None, references=None):
+         agent="", completed=None, failed_attempts=None, pending=None, references=None, default_session_id=None):
     task = db.slug_id(task)
     scope = db.work_scope(root)
     _validate_session_id(session_id)
@@ -218,6 +218,8 @@ def save(cx, root, task, *, goal=None, progress=None, next_step=None, blockers=N
         if not state.get("goal"):
             raise ValueError("A work checkpoint needs a goal")
         owner = session_id if session_id is not None else previous["session_id"] if previous else ""
+        if not owner and session_id is None and default_session_id:
+            owner = _validate_session_id(default_session_id)
         completion = status or (previous["status"] if previous else "open")
         version = previous["revision"] + 1 if previous else 1
         cx.execute("""

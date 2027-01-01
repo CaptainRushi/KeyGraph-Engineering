@@ -1,6 +1,7 @@
 ## KGE memory
 
 - When the user asks to use KGE for this project, call `kge_init` once in the selected worktree. For a terminal-only session, run `kge init` or `python3 .kge/kge/cli.py init`. Check the reported root and index results.
+- In linked worktrees, check `shared_memory_root` from initialization. Treat primary notes as read-only context. Save branch-specific work locally. Label primary notes `private` or `worktree-only` to exclude them from shared recall.
 - Use the compact YAML from `kge_recall` as historical context. Follow the current task instructions and re-read files marked `stale: true` before using their notes.
 - Use `kge_get` for a named or linked keyword. Use `kge_link` for a verified relationship and `kge_alias` for recurring user phrasing.
 - For session continuity across agents and turns, use `kge_sessions` to list sessions, `kge_session_search` to locate prior work, `kge_session_resume` for compact handoff YAML, `kge_session_timeline` for chronological events, `kge_session_get` / `kge_session_expand` to inspect details on demand, `kge_memory_history` for keyword revisions, and `kge_memory_health` for store diagnostics.

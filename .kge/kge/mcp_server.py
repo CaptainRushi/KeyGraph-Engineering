@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import time
+import uuid
 
 _source_script = not __package__
 if _source_script:
@@ -13,6 +14,9 @@ if _source_script:
     __package__ = "kge"
 
 from . import __version__, db, graph, onboarding, packer, verifier
+
+# One stdio process serves one client connection. Explicit host IDs take precedence.
+MCP_SESSION_ID = "mcp-" + uuid.uuid4().hex
 
 YAML_TOOLS = (
     "kge_recall", "kge_get", "kge_save", "kge_label", "kge_labels",
@@ -62,7 +66,7 @@ TOOLS = {
     "kge_get": ("Read a keyword or pin with its full notes, labels, history, and live anchor status.",
                 {"keyword": TEXT}, ("keyword",)),
     "kge_save": ("Save or update a short mnemonic keyword directly with ok/fail notes, anchor, labels, and aliases.",
-                 {"keyword": TEXT, "ok": TEXT, "fail": TEXT, "where": TEXT,
+                 {"keyword": TEXT, "ok": TEXT, "fail": TEXT, "where": TEXT, "session_id": TEXT,
                   "labels": STR_LIST, "aliases": STR_LIST, "kind": TEXT,
                   "replace_labels": {"type": "boolean"}, "score": UNIT},
                  ("keyword",)),
@@ -77,7 +81,7 @@ TOOLS = {
     "kge_compress_session": ("Distill a coding transcript, Git patch, Markdown decision log, or labeled facts.",
                              {"session_id": TEXT, "source_path_or_text": TEXT,
                               "keyword": TEXT, "labels": STR_LIST},
-                             ("session_id", "source_path_or_text")),
+                             ("source_path_or_text",)),
     "kge_alias": ("Map a prompt phrase to a YAML keyword.",
                   {"phrase": TEXT, "keyword": TEXT}, ("phrase", "keyword")),
     "kge_graph_query": ("Trace callers, callees, impacted files, or tests in a local Graphify snapshot.",
@@ -166,7 +170,7 @@ def call_tool(cx, root, name, args):
     if not isinstance(args, dict) or not set(required) <= args.keys() <= properties.keys():
         raise ValueError("Tool arguments do not match the input schema")
     if name == "kge_init":
-        return onboarding.initialize(root, index=True)
+        return {**onboarding.initialize(root, index=True), "session_id": MCP_SESSION_ID}
     if cx is None and name in ("kge_recall", "kge_save", "kge_compress_session", "kge_work_save",
                                 "kge_pin", "kge_session_close", "kge_learn_alias"):
         onboarding.ensure_memory(root)
@@ -183,11 +187,14 @@ def call_tool(cx, root, name, args):
         if name == "kge_recall":
             value = client.kge_recall(**args, allow_semantic_load=True)
             return {"memory": value}
+        if name in ("kge_save", "kge_compress_session"):
+            args = {"session_id": MCP_SESSION_ID, **args}
+            if args["session_id"] is None:
+                raise ValueError("Expected a session ID")
         if name == "kge_save":
-            call_args = dict(args)
-            if "labels" in call_args:
-                call_args["labels_list"] = call_args.pop("labels")
-            return client.kge_save(**call_args)
+            if "labels" in args:
+                args["labels_list"] = args.pop("labels")
+            return client.kge_save(**args)
         if name == "kge_label":
             return client.kge_label(args["keyword"], args["action"], args["labels"])
         return getattr(client, name)(**args)
@@ -200,8 +207,9 @@ def call_tool(cx, root, name, args):
     if name in ("kge_work_save", "kge_work_resume"):
         from . import work
 
-        action = work.save if name == "kge_work_save" else work.resume
-        return action(cx, Path(root).resolve(), **args)
+        if name == "kge_work_save":
+            return work.save(cx, Path(root).resolve(), default_session_id=MCP_SESSION_ID, **args)
+        return work.resume(cx, Path(root).resolve(), **args)
     if name == "kge_check_status":
         from . import verification
 
@@ -438,7 +446,11 @@ def call_tool(cx, root, name, args):
                 )
             stored = db.upsert_node(cx, slug, **fields)
             if stored:
+                from . import capture
+
                 db.rebalance(cx)
+                capture.record_event(cx, root, MCP_SESSION_ID, "decision", summary=f"Pinned #{slug}",
+                                     keywords=[slug], agent="mcp", durable=False, auto_backup=False)
             return {"slug": slug, "stored": stored}
         if name == "kge_link":
             db.link(cx, **args)
@@ -528,6 +540,7 @@ def main():
         root = root.resolve() if root is not None else _default_root()
     except (OSError, ValueError) as error:
         sys.exit(f"KGE: {error}")
+    wrote_session = False
     for line in sys.stdin:
         try:
             request = json.loads(line)
@@ -536,10 +549,25 @@ def main():
         else:
             try:
                 response = dispatch(None, root, request)
+                if response and isinstance(request, dict) and request.get("method") == "tools/call":
+                    payload = response.get("result", {}).get("structuredContent")
+                    if payload and request["params"]["name"] in (
+                        "kge_save", "kge_work_save", "kge_pin", "kge_compress_session"
+                    ):
+                        wrote_session = True
             except (OSError, sqlite3.Error):
                 response = rpc_error(request.get("id"), -32603, "KGE storage error")
         if response is not None:
             print(json.dumps(response, ensure_ascii=False), flush=True)
+
+    # Each write is durable before the reply. EOF only finalizes our own session.
+    if wrote_session:
+        from . import sessions
+
+        try:
+            sessions.finish_automatic(root, MCP_SESSION_ID)
+        except (OSError, sqlite3.Error):
+            print("KGE: could not finalize the MCP session", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -618,6 +618,12 @@ def _check_stale_deps(root, *, cx=None):
             cx.close()
 
 
+@lru_cache(maxsize=256)
+def _compact_cost(wire):
+    """Cache the exact YAML cost of a short candidate, never a lookup or anchor status."""
+    return estimated_tokens(yaml_store.dump(json.loads(wire), compact=True))
+
+
 def recall(
     memory,
     prompt,
@@ -697,6 +703,8 @@ def recall(
         wire = json.dumps(packet, ensure_ascii=False)
         if "'" not in wire and estimated_tokens(wire) <= max_tokens:
             return True
+        if len(wire) <= 4096:
+            return _compact_cost(wire) <= max_tokens
         return estimated_tokens(yaml_store.dump(packet, compact=True)) <= max_tokens
 
     words = _terms(cleaned_prompt, use_concepts=use_concepts)
@@ -716,6 +724,8 @@ def recall(
         for key in keys:
             notes, scores, node = selected[key]
             entry = anchor_status(node, root, hashes=hashes, anchored_files=anchored_files)
+            if node.get("source") == "primary":
+                entry["source"] = "primary"
             if node.get("archived"):
                 entry["archived"] = True
             if key in superseded:

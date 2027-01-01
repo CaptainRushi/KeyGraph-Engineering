@@ -240,6 +240,39 @@ class BackupRestoreTests(unittest.TestCase):
             self.assertEqual(cx.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(cx.execute("SELECT count(*) FROM session_records WHERE session_id='bk-s1'").fetchone()[0], 1)
 
+    def test_daily_pruning_keeps_all_manual_snapshots_for_the_utc_day(self):
+        with closing(db.connect(self.root)):
+            pass
+        start = 1767225600.0
+        first = backup.create_backup(self.root, label="pre-init", now=start)
+        second = backup.create_backup(self.root, label="pre-import", now=start + 10)
+        daily = backup.maybe_daily_backup(self.root, now=start + 21)
+        self.assertIsNotNone(daily)
+        for item in (first, second, daily):
+            self.assertIn(item["snapshot_id"], daily["pruned"]["kept"])
+            self.assertTrue(backup.validate_backup(item["snapshot_id"], root=self.root)["valid"])
+        self.assertIsNone(backup.maybe_daily_backup(self.root, now=start + 22))
+
+    def test_doctor_distinguishes_idle_and_held_locks_regardless_of_age(self):
+        with closing(db.connect(self.root)):
+            pass
+        path = self.root / ".kge" / "memory.lock"
+        self.assertFalse(backup.doctor(self.root)["artifacts"]["lock"]["exists"])
+        self.assertFalse(path.exists())
+        path.touch(mode=0o600)
+        os.utime(path, (1000000000, 1000000000))
+        before = path.stat()
+        idle = backup.doctor(self.root)
+        self.assertFalse(idle["artifacts"]["lock"]["stale"])
+        self.assertIs(idle["artifacts"]["lock"]["held"], False)
+        self.assertNotIn("Stale lock", str(idle["recommendations"]))
+        with backup._locked_file(path):
+            held = backup.doctor(self.root)["artifacts"]["lock"]
+            self.assertIs(held["held"], True)
+            self.assertFalse(held["stale"])
+        self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(path.stat().st_ino, before.st_ino)
+
     def test_daily_snapshot_once_per_utc_day_and_gfs_retention(self):
         self._seed(self.root)
         t_day1 = 1767225600.0  # 2026-01-01T00:00:00Z

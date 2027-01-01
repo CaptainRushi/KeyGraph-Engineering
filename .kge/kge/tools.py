@@ -12,7 +12,7 @@ import stat
 import sys
 import time
 
-from . import db, distiller, graph, labels, recall, yaml_store
+from . import db, distiller, graph, labels, project, recall, yaml_store
 
 YAML_TOOLS = (
     "kge_recall", "kge_get", "kge_save", "kge_label", "kge_labels",
@@ -135,10 +135,34 @@ def _transcript_matches_root(fd, root):
     return False
 
 
+def _session_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value):
+        raise ValueError("Expected a session ID of up to 128 letters, digits or punctuation (._:-)")
+    return value
+
+
+def _remember_session(hot, cold, sid, keys, timestamp, delta):
+    """Publish sessions and their keyword references under the same YAML lock."""
+    prior = hot["sessions"].get(sid) or cold["sessions"].get(sid)
+    if prior is None:
+        hot["meta"]["turn_count"] += 1
+    prior = prior or {}
+    hot["sessions"][sid] = {
+        "ts": prior.get("ts", timestamp),
+        "kws": list(dict.fromkeys([*keys, *prior.get("kws", ())])),
+        "delta": delta,
+    }
+    for key in keys:
+        node = hot["keywords"][key]
+        node["sessions"] = list(dict.fromkeys([sid, *node.get("sessions", ())]))
+
+
 class Tools:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.store = yaml_store.Store(self.root / ".kge", root=self.root)
+        primary = project.primary_worktree(self.root)
+        self.shared = yaml_store.Store(primary / ".kge", root=primary) if primary else None
 
     def _read_source(self, source):
         if isinstance(source, Path):
@@ -180,8 +204,48 @@ class Tools:
                 return _read_regular_file(resolved), rel.as_posix()
         return source, ""
 
-    def _all_memory(self):
-        hot, cold = self.store.load(), self.store.load(archive=True)
+    def _layers(self):
+        """Overlay primary YAML notes for reads only. Local names always win."""
+        hot, cold = self.store.load_pair()
+        if self.shared is None:
+            return hot, cold
+        try:
+            shared_hot, shared_cold = self.shared.load_pair()
+        except (OSError, ValueError, RuntimeError):
+            print("KGE: primary project memory unavailable, using local memory", file=sys.stderr)
+            return hot, cold
+
+        local_keys = hot["keywords"].keys() | cold["keywords"].keys()
+        local_aliases = hot["aliases"].keys() | cold["aliases"].keys()
+        shared = shared_cold["keywords"] | shared_hot["keywords"]
+        visible = {
+            key for key, node in shared.items()
+            if key not in local_keys and recall.normalize(key) not in local_aliases
+            and not {"private", "worktree-only"}.intersection(node.get("labels", ()))
+        }
+
+        def overlay(local, inherited):
+            keywords = dict(local["keywords"])
+            for key, node in inherited["keywords"].items():
+                if key not in visible:
+                    continue
+                # Sessions, directives and revision history belong to the source checkout.
+                fields = ("ok", "fail", "where", "hash", "line_hash", "window_hash", "labels", "score", "superseded")
+                entry = {field: node[field] for field in fields if field in node}
+                links = {rel: [v for v in values if v in visible or v in local_keys]
+                         for rel, values in node.get("links", {}).items()}
+                keywords[key] = dict(entry, links=links, sessions=[], out=[], source="primary")
+            aliases = {phrase: target for phrase, target in inherited["aliases"].items()
+                       if target in visible and phrase not in local_aliases and phrase not in local_keys}
+            return {**local, "keywords": keywords, "aliases": aliases | local["aliases"]}
+
+        return overlay(hot, shared_hot), overlay(cold, shared_cold)
+
+    def _all_memory(self, *, local_only=False):
+        if local_only:
+            hot, cold = self.store.load_pair()
+        else:
+            hot, cold = self._layers()
         return {section: cold[section] | hot[section] for section in yaml_store.SECTIONS}
 
     def _semantic_hits(self, prompt, *, allowed_keys=None, allow_load=False, min_cosine=None, cx=None):
@@ -297,6 +361,9 @@ class Tools:
                             semantic_hits = None
             except sqlite3.Error:
                 pass
+        for key in pins:
+            if memory["keywords"].get(key, {}).get("source") == "primary":
+                del memory["keywords"][key]
         return recall.recall(
             memory,
             prompt,
@@ -386,24 +453,24 @@ class Tools:
     def kge_get(self, keyword):
         if not isinstance(keyword, str):
             raise ValueError("Expected a keyword")
-        hot = self.store.load()
-        cold = None
+        hot, cold = self._layers()
         key = keyword.casefold().strip().removeprefix("#")
         key = hot["aliases"].get(recall.normalize(key), key) if key not in hot["keywords"] else key
         node = hot["keywords"].get(key)
         if node is None:
-            cold = self.store.load(archive=True)
             if key not in cold["keywords"]:
                 key = cold["aliases"].get(recall.normalize(key), key)
             node = hot["keywords"].get(key) or cold["keywords"].get(key)
         if node is None:
             return self._get_pin(keyword)
+        if node.get("source") == "primary":
+            pin = self._get_pin(keyword)
+            if pin:
+                return pin
         sessions = {}
         for sid in node.get("sessions", ()):
             session = hot["sessions"].get(sid)
             if session is None:
-                if cold is None:
-                    cold = self.store.load(archive=True)
                 session = cold["sessions"].get(sid)
             if session and session.get("delta"):
                 sessions[sid] = session["delta"]
@@ -472,7 +539,10 @@ class Tools:
         kind=None,
         replace_labels=False,
         score=0.85,
+        session_id=None,
     ):
+        if session_id is not None:
+            _session_id(session_id)
         key = db.slug_id(keyword)
         if not isinstance(ok, str) or not isinstance(fail, str) or not isinstance(where, str):
             raise ValueError("Expected text values for ok, fail, and where")
@@ -569,12 +639,19 @@ class Tools:
                 for owner in displaced_owners
             }
 
-        self._record_revisions(revisions, default_reason="kge_save")
+            delta = clean_ok or clean_fail or f"Saved anchor for {key}"
+            if session_id:
+                _remember_session(hot, cold, session_id, [key], db.utc_iso(), delta)
+        self._record_revisions(revisions, default_reason="kge_save", session_id=session_id,
+                               session_delta=delta, session_keys=[key])
+        if session_id:
+            self._maybe_backup()
         self._sync_embedding(key, node, saved_aliases)
         for owner, owner_node in displaced_owners.items():
             self._sync_embedding(owner, owner_node, displaced_aliases[owner])
         return {
             "keyword": key,
+            **({"session_id": session_id} if session_id else {}),
             "where": node["where"],
             "ok": node["ok"],
             "fail": node["fail"],
@@ -617,7 +694,7 @@ class Tools:
         return {"keyword": key, "labels": updated}
 
     def kge_labels(self):
-        hot, cold = self.store.load(), self.store.load(archive=True)
+        hot, cold = self._layers()
         counts: dict[str, dict[str, int]] = {}
 
         def bump(tag, bucket):
@@ -653,7 +730,7 @@ class Tools:
     def kge_reindex(self, *, backend=None, model=None, allow_download=True):
         from . import embeddings, semantic_index
 
-        memory = self._all_memory()
+        memory = self._all_memory(local_only=True)
         embedder = embeddings.get_backend(
             self.root, backend=backend, model=model, allow_download=allow_download, allow_load=True
         )
@@ -667,7 +744,7 @@ class Tools:
     def kge_semantic_status(self):
         from . import semantic_index
 
-        memory = self._all_memory()
+        memory = self._all_memory(local_only=True)
         database = self.root / ".kge" / "memory.sqlite"
         if database.is_file() and not database.is_symlink():
             try:
@@ -679,7 +756,7 @@ class Tools:
         return semantic_index.status(None, self.root, memory)
 
     def kge_directory(self):
-        hot = self.store.load()
+        hot, _ = self._layers()
         lines = []
         for key in sorted(hot["keywords"]):
             node = hot["keywords"][key]
@@ -687,7 +764,8 @@ class Tools:
             tag_part = f" [{tags}]" if tags else ""
             where = node.get("where", "")
             where_part = f" -> {where}" if where else ""
-            lines.append(f"{key}{tag_part}{where_part}")
+            origin = " (primary)" if node.get("source") == "primary" else ""
+            lines.append(f"{key}{tag_part}{where_part}{origin}")
         database = self.root / ".kge" / "memory.sqlite"
         if database.is_file() and not database.is_symlink():
             try:
@@ -720,7 +798,8 @@ class Tools:
                 pass
         return "\n".join(lines)
 
-    def _record_revisions(self, revisions, *, session_id=None, default_reason="", storage_warning=None):
+    def _record_revisions(self, revisions, *, session_id=None, default_reason="", storage_warning=None,
+                          session_delta="", session_keys=()):
         """Record YAML mutations/evictions in SQLite memory_revisions outside memory.lock."""
         if not revisions and not storage_warning:
             return []
@@ -752,9 +831,18 @@ class Tools:
         try:
             with closing(db.connect(self.root)) as cx:
                 with durable_write(cx):
-                    if session_id and ensure_session is not None:
-                        ensure_session(cx, session_id, started_at=now)
                     event_id = None
+                    if session_id and session_delta and capture is not None:
+                        summary, _ = capture.scrub_text(session_delta)
+                        event = capture.record_event(
+                            cx, self.root, session_id, "memory_save", summary=summary,
+                            keywords=session_keys, payload={"source": default_reason},
+                            timestamp=now, durable=False, auto_backup=False,
+                        )
+                        event_id = event["event_id"]
+                        cx.execute("UPDATE session_records SET summary=? WHERE session_id=?", (summary, session_id))
+                    elif session_id and ensure_session is not None:
+                        ensure_session(cx, session_id, started_at=now)
                     if storage_warning and capture is not None:
                         target_sid = session_id or f"kge-yaml-{int(now)}"
                         if ensure_session is not None:
@@ -856,8 +944,7 @@ class Tools:
         )
 
     def _save_facts(self, session_id, facts, lock_timeout, *, explicit_label=""):
-        if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", session_id):
-            raise ValueError("Expected a session ID of up to 128 letters, digits or punctuation (._:-)")
+        _session_id(session_id)
         keywords, aliases, timestamp, delta = facts
         if not keywords:
             return {"session_id": session_id, "keywords": 0}
@@ -875,13 +962,9 @@ class Tools:
                         phrase: remap.get(target, target)
                         for phrase, target in aliases.items()
                     }
-                prior = hot["sessions"].get(session_id) or cold["sessions"].get(session_id)
-                if prior is None:
-                    hot["meta"]["turn_count"] += 1
                 for key, node in keywords.items():
                     previous = hot["keywords"].get(key) or cold["keywords"].get(key, {})
-                    session_ids = previous.get("sessions", ())
-                    node["sessions"] = list(dict.fromkeys([session_id, *session_ids]))
+                    node["sessions"] = previous.get("sessions", [])
                     edges = node["links"]
                     node["links"] = previous.get("links", {}).copy()
                     for relationship, targets in edges.items():
@@ -906,12 +989,7 @@ class Tools:
                     if old and old != key and (old in hot["keywords"] or old in cold["keywords"]):
                         _edge(hot["keywords"][key], old, "part_of")
                     hot["aliases"].setdefault(phrase, old or key)
-                previous_keys = prior.get("kws", ()) if prior else ()
-                hot["sessions"][session_id] = {
-                    "ts": prior.get("ts", timestamp) if prior else timestamp,
-                    "kws": list(dict.fromkeys([*keywords, *previous_keys])),
-                    "delta": delta,
-                }
+                _remember_session(hot, cold, session_id, keywords, timestamp, delta)
         except yaml_store.StorageLimitError as error:
             self._record_revisions(
                 error.revisions, session_id=session_id,
@@ -924,7 +1002,8 @@ class Tools:
                 "warning": str(error),
                 "preserved_in_sqlite": True,
             }
-        self._record_revisions(revisions, session_id=session_id, default_reason="kge_compress_session")
+        self._record_revisions(revisions, session_id=session_id, default_reason="kge_compress_session",
+                               session_delta=delta, session_keys=list(keywords))
         for key, node in keywords.items():
             self._sync_embedding(key, node, [phrase for phrase, owner in aliases.items() if owner == key])
         self._maybe_backup()
@@ -994,7 +1073,7 @@ class Tools:
             self._sync_embedding(old_owner, old_node, old_aliases)
         return {"phrase": phrase, "keyword": keyword}
 
-    def hook(self, event, name, *, lock_timeout=None):
+    def hook(self, event, name, *, lock_timeout=None, progress=None):
         if not isinstance(event, dict):
             raise ValueError("Unexpected hook payload")
         event_name = event.get("hook_event_name", name)
@@ -1016,8 +1095,17 @@ class Tools:
             if not isinstance(message, str):
                 message = ""
             if transcript or message:
-                self.kge_compress_session(event.get("session_id"), (transcript or message) + "\n",
-                                          final_message=message, last_turn=True, lock_timeout=lock_timeout)
+                saved = self.kge_compress_session(event.get("session_id"), (transcript or message) + "\n",
+                                                  final_message=message, last_turn=True, lock_timeout=lock_timeout)
+                if saved["keywords"]:
+                    return {}
+            if progress:
+                from hashlib import sha256
+
+                sid = _session_id(event.get("session_id"))
+                key = "progress-" + sha256(sid.encode()).hexdigest()[:16]
+                self.kge_compress_session(sid, f"Result: {progress}\n", keyword=key, labels=["worktree-only"],
+                                          last_turn=True, lock_timeout=lock_timeout)
         return {}
 
     def _hook_transcript(self, path):

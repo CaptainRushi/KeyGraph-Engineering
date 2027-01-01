@@ -57,7 +57,6 @@ MAX_ARCHIVE_TOTAL_BYTES = MAX_ARCHIVE_MEMBER_BYTES * len(ALLOWED_SNAPSHOT_FILES)
 MAX_LABEL_CHARS = 120
 COPY_CHUNK_BYTES = 64 * 1024
 WAL_WARN_BYTES = 16 * 1024 * 1024
-STALE_LOCK_SECONDS = 300
 DELETION_POLICY_NOTE = (
     "Deleting a session removes live DB history, while older retained backups "
     "retain prior state until pruned or deleted."
@@ -229,15 +228,15 @@ def _stream_copy_secure(src, dst):
 
 
 @contextmanager
-def _locked_file(path, timeout=LOCK_TIMEOUT, *, blocking=True):
-    flags = os.O_RDWR | os.O_CREAT | _NOFOLLOW
+def _locked_file(path, timeout=LOCK_TIMEOUT, *, blocking=True, probe=False):
+    flags = os.O_RDWR | _NOFOLLOW | (0 if probe else os.O_CREAT)
     try:
         fd = os.open(path, flags, 0o600)
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise ValueError(f"Refusing to follow symlink at {path.name}") from error
         raise
-    if os.name == "posix":
+    if not probe and os.name == "posix":
         try:
             os.fchmod(fd, 0o600)
         except OSError:
@@ -524,7 +523,7 @@ def create_backup(root, *, label="", reason="manual", output=None, prune=True, n
         prune_result = _prune_backups_impl(
             root,
             now=ts,
-            preserve_manual_day=_utc_day(ts) if clean_reason == "manual" else None,
+            preserve_manual_day=_utc_day(ts),
         )
 
     return {
@@ -1406,20 +1405,19 @@ def _check_artifacts(kge_dir, backups_dir, now):
                 orphan_snapshots.append(str(entry))
 
     lock_path = kge_dir / "memory.lock"
-    lock_info = {"exists": False, "stale": False, "age_seconds": 0.0}
-    if lock_path.exists() and not lock_path.is_symlink():
-        try:
-            age = max(0.0, now - lock_path.stat().st_mtime)
-            stale = False
-            if age > STALE_LOCK_SECONDS:
-                try:
-                    with _locked_file(lock_path, blocking=False):
-                        stale = True
-                except TimeoutError:
-                    stale = False
-            lock_info = {"exists": True, "stale": stale, "age_seconds": round(age, 2)}
-        except OSError:
-            pass
+    # Writers reuse the same inode. Neither its age nor an active OS lock
+    # indicates an abandoned writer. Never create, chmod or unlink it here.
+    lock_info = {"exists": False, "stale": False, "held": None, "age_seconds": 0.0}
+    try:
+        info = lock_path.lstat()
+        if stat.S_ISREG(info.st_mode):
+            lock_info.update(exists=True, age_seconds=round(max(0.0, now - info.st_mtime), 2))
+            with _locked_file(lock_path, blocking=False, probe=True):
+                lock_info["held"] = False
+    except TimeoutError:
+        lock_info["held"] = True
+    except (OSError, ValueError):
+        pass
 
     wal_path = kge_dir / "memory.sqlite-wal"
     shm_path = kge_dir / "memory.sqlite-shm"
@@ -1499,11 +1497,6 @@ def doctor(root, cx=None):
         recommendations.append(f"Inspect incomplete/orphan backup entries: {', '.join(artifacts['orphan_snapshots'])}.")
     if artifacts["wal_bytes"] > WAL_WARN_BYTES:
         recommendations.append("SQLite WAL file is large; consider checkpointing.")
-    if artifacts["lock"]["stale"]:
-        recommendations.append(
-            "Stale lock file detected (.kge/memory.lock); verify no KGE process is running before removing."
-        )
-
     qc = memory_health.get("quick_check") if isinstance(memory_health, dict) else None
     if isinstance(qc, dict):
         qc_ok = bool(qc.get("ok"))
