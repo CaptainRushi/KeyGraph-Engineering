@@ -39,8 +39,9 @@ RESOURCES = [
 ]
 TOOLS = {
     "kge_init": ('Use KGE for this project. Prepare local YAML, SQLite, backups and Git exclusions, '
-                 'sync recent Git history and import an existing Graphify export if needed. Safe to repeat.',
-                 {"worktree": TEXT}, ()),
+                 'sync recent Git history and import an existing Graphify export if needed. '
+                 'Set install_rules only on request to write project agent instructions.',
+                 {"worktree": TEXT, "install_rules": {"type": "boolean", "default": False}}, ()),
     "kge_expand": ("Read a node, inherited directives, live staleness and incident links.",
                    {"slug": TEXT, "max_tokens": BUDGET}, ("slug",)),
     "kge_expand_many": ("Read multiple nodes within one shared context budget.",
@@ -179,7 +180,8 @@ def call_tool(cx, root, name, args):
     if name == "kge_init":
         if "worktree" in args and Path(args["worktree"]).resolve() != Path(root).resolve():
             raise ValueError("Select the configured worktree or start KGE with --auto-worktree")
-        return {**onboarding.initialize(root, index=True), "session_id": MCP_SESSION_ID}
+        result = onboarding.initialize(root, index=True, install_rules=args.get("install_rules", False))
+        return {**result, "session_id": MCP_SESSION_ID}
     if cx is None and name in ("kge_recall", "kge_save", "kge_compress_session", "kge_work_save",
                                 "kge_pin", "kge_session_close", "kge_learn_alias"):
         onboarding.ensure_memory(root)
@@ -494,7 +496,7 @@ def dispatch(cx, root, request):
     if method == "initialize":
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
-                  "instructions": onboarding.AGENT_INSTRUCTIONS,
+                  "instructions": onboarding.startup_instructions(root),
                   "capabilities": {"tools": {}, "resources": {}}, "serverInfo": {"name": "kge", "version": __version__}}
     elif method == "ping":
         result = {}
