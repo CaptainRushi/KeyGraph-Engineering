@@ -56,7 +56,7 @@ CHECK_STATUS = "KGE_CHECK_EXIT="
 PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 HOOKS = ("hook-session-start", "hook-pre-prompt", "hook-post-tool", "hook-stop")
 HISTORY_COMMANDS = (
-    "collect", "project-sessions", "sessions", "search", "session-search", "resume", "session-resume",
+    "preflight", "collect", "project-sessions", "sessions", "search", "session-search", "resume", "session-resume",
     "timeline", "session-timeline", "session", "session-get", "session-expand",
     "session-delete", "history", "memory-history", "health", "memory-health",
     "backup", "backup-list", "backup-validate", "restore", "doctor", "migrate-legacy",
@@ -719,7 +719,12 @@ def history_main(command, arguments):
     parser = argparse.ArgumentParser(prog=prog, description=f"KGE {prog} command")
     parser.add_argument("--root", type=Path, default=None)
 
-    if command == "collect":
+    if command == "preflight":
+        parser.add_argument("prompt")
+        parser.add_argument("--file", dest="files", action="append")
+        parser.add_argument("--dependency", dest="dependencies", action="append")
+        parser.add_argument("--symbol", default="")
+    elif command == "collect":
         parser.add_argument("--watch", action="store_true")
         parser.add_argument("--interval", type=int, default=60)
     elif command == "project-sessions":
@@ -811,7 +816,10 @@ def history_main(command, arguments):
     exit_code = 0
     try:
         root = args.root.resolve() if args.root is not None else _default_root()
-        if command == "collect":
+        if command == "preflight":
+            from . import preflight
+            result = preflight.run(root, args.prompt, args.files, args.dependencies, args.symbol)
+        elif command == "collect":
             from . import project_sessions
             if not 1 <= args.interval <= 86400:
                 raise ValueError("Expected interval between 1 and 86400 seconds")
@@ -1075,7 +1083,8 @@ def main():
                     result = work.save(cx, root, args.source, **fields)
                 else:
                     task = args.source
-                    if task is None and not sys.stdin.isatty():
+                    if task == "-":
+                        task = None
                         raw = sys.stdin.buffer.read(16 * 1024 + 1)
                         if len(raw) > 16 * 1024:
                             raise ValueError("Resume JSON exceeds 16 KiB")
@@ -1087,7 +1096,7 @@ def main():
                                 if not isinstance(fields["task"], str) or not fields["task"].strip():
                                     raise ValueError("Invalid task in resume JSON")
                                 task = fields["task"].strip()
-                    result = work.resume(cx, root, task)
+                    result = work.resume_or_suggest(cx, root, task)
         except (OSError, ValueError, TypeError, sqlite3.Error) as error:
             print(f"KGE: {error}", file=sys.stderr)
             return 1

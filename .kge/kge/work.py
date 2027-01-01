@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import re
+import sqlite3
 import time
 
 from . import db, graph, memory_text, packer, verification, verifier
@@ -1044,6 +1045,26 @@ def resume(cx, root, task=None, *, session_id=None, timeout=1, revision=None,
         **state, "files": files,
         "checks": checks_out,
     }, cx, root, scope, checks_out, snapshot, timeout)
+
+
+def resume_or_suggest(cx, root, task=None, *, history=None):
+    """Keep local checkpoint ownership. Offer read-only pointers only on untargeted misses."""
+    from . import project_sessions
+
+    result = resume(cx, root, task)
+    if task is not None or result["status"] != "missing":
+        return result
+    history = history or project_sessions.Index(root)
+    try:
+        rows = history.query(limit=3, remote=True, prefer_open=True)["sessions"]
+    except (ValueError, OSError, sqlite3.Error):
+        return result
+    pending = [{"ref": row["ref"], "worktree": row["worktree"], "branch": row["branch"],
+                "task": item["task"], "next": item["next"]}
+               for row in rows for item in row["open_tasks"][:3]]
+    if pending:
+        return {"status": "project_history", "suggestions": pending[:3], "expand": "kge_project_sessions"}
+    return result
 
 
 def context(cx, root, session, packet, cap, window, *, source=None):
