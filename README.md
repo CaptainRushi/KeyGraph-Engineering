@@ -45,15 +45,15 @@ Install the package once and connect it to each Git project where you want memor
 Download the wheel from [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases). From the directory containing the wheel, install it in its own environment with [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/).
 
 ```sh
-pipx install ./keyword_engineering-2.3.6-py3-none-any.whl
+pipx install ./keyword_engineering-2.3.7-py3-none-any.whl
 # Or use uv
-uv tool install ./keyword_engineering-2.3.6-py3-none-any.whl
+uv tool install ./keyword_engineering-2.3.7-py3-none-any.whl
 ```
 
-To upgrade an existing `uv` installation directly from the v2.3.6 release, run
+To upgrade an existing `uv` installation directly from the v2.3.7 release, run
 
 ```sh
-uv tool install --force https://github.com/CaptainRushi/KeyGraph-Engineering/releases/download/v2.3.6/keyword_engineering-2.3.6-py3-none-any.whl
+uv tool install --force https://github.com/CaptainRushi/KeyGraph-Engineering/releases/download/v2.3.7/keyword_engineering-2.3.7-py3-none-any.whl
 kge --version
 ```
 
@@ -68,7 +68,7 @@ If a Linux non-login shell cannot find KGE after a `uv tool install`, run `expor
 Pull the public KGE image from GitHub Container Registry. Anyone can pull it without signing in.
 
 ```sh
-docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.6
+docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.7
 ```
 
 From the root of a Git project, run `kge doctor` using the container. The bind mount keeps KGE memory in your project directory.
@@ -76,7 +76,7 @@ From the root of a Git project, run `kge doctor` using the container. The bind m
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,source=$PWD,target=/work" \
-  ghcr.io/captainrushi/keygraph-engineering:2.3.6 doctor
+  ghcr.io/captainrushi/keygraph-engineering:2.3.7 doctor
 ```
 
 ### Ask your agent to use KGE
@@ -98,7 +98,7 @@ KGE creates the following local files and registers them in Git’s local exclus
 
 Client setup, first recall, note or checkpoint saves, co-change sync and direct Graphify imports also prepare missing memory files in a Git checkout. The initial YAML contains empty sections until a real save. Listing MCP tools or printing `kge setup rules` leaves the checkout untouched.
 
-### Check a task before editing (2.3.7 development preview)
+### Check a task before editing
 
 In the checkout you plan to edit, run one command to initialize memory and collect a compact task briefing.
 
