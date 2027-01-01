@@ -56,7 +56,7 @@ CHECK_STATUS = "KGE_CHECK_EXIT="
 PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 HOOKS = ("hook-session-start", "hook-pre-prompt", "hook-post-tool", "hook-stop")
 HISTORY_COMMANDS = (
-    "project-sessions", "sessions", "search", "session-search", "resume", "session-resume",
+    "collect", "project-sessions", "sessions", "search", "session-search", "resume", "session-resume",
     "timeline", "session-timeline", "session", "session-get", "session-expand",
     "session-delete", "history", "memory-history", "health", "memory-health",
     "backup", "backup-list", "backup-validate", "restore", "doctor", "migrate-legacy",
@@ -719,7 +719,10 @@ def history_main(command, arguments):
     parser = argparse.ArgumentParser(prog=prog, description=f"KGE {prog} command")
     parser.add_argument("--root", type=Path, default=None)
 
-    if command == "project-sessions":
+    if command == "collect":
+        parser.add_argument("--watch", action="store_true")
+        parser.add_argument("--interval", type=int, default=60)
+    elif command == "project-sessions":
         parser.add_argument("--query", default="")
         parser.add_argument("--ref", default="")
         parser.add_argument("--limit", type=int, default=10)
@@ -808,7 +811,20 @@ def history_main(command, arguments):
     exit_code = 0
     try:
         root = args.root.resolve() if args.root is not None else _default_root()
-        if command == "project-sessions":
+        if command == "collect":
+            from . import project_sessions
+            if not 1 <= args.interval <= 86400:
+                raise ValueError("Expected interval between 1 and 86400 seconds")
+            try:
+                while True:
+                    result = project_sessions.Index(root, git_only=True).activity
+                    print(json.dumps(result, ensure_ascii=False), flush=True)
+                    if not args.watch or not result["enabled"]:
+                        return int("warning" in result)
+                    time.sleep(args.interval)
+            except KeyboardInterrupt:
+                return 0
+        elif command == "project-sessions":
             from . import project_sessions
             result = project_sessions.Index(root).query(args.query, args.ref, args.limit, args.offset)
         elif command == "backup":

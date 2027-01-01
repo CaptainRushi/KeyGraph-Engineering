@@ -13,7 +13,7 @@ import subprocess
 import sys
 import uuid
 
-from . import capture, packer, project
+from . import capture, git_activity, packer, project
 
 PRIVATE = {"private", "worktree-only"}
 _ERRORS = (TypeError, KeyError, AttributeError, OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError, ImportError)
@@ -212,10 +212,12 @@ def publish(root, *, deleted=None):
 
 
 class Index:
-    def __init__(self, root):
+    def __init__(self, root, *, git_only=False):
+        self.activity = {"enabled": False}
+        root = Path(root).resolve()
         self.path = self.origin = None
         self.skipped = 0
-        if not enabled():
+        if not enabled() or (git_only and not git_activity.enabled()):
             return
         try:
             dirs = _git_dirs(root)
@@ -223,28 +225,40 @@ class Index:
                 return
             self.path = dirs[1] / "kge" / "sessions.sqlite"
             listing = project.git_output(root, "worktree", "list", "--porcelain", "-z")
-            for field in listing.split("\0"):
-                if not field.startswith("worktree "):
+            candidates = []
+            registered = 0
+            for block in listing.split("\0\0"):
+                fields = block.split("\0")
+                if not fields[0].startswith("worktree ") or "bare" in fields:
                     continue
-                candidate = Path(field[9:]).resolve()
+                registered += 1
                 try:
+                    candidate = Path(fields[0][9:]).resolve()
                     peer = dirs if candidate == root else _git_dirs(candidate)
-                    if peer and peer[1] == dirs[1]:
+                    if not peer or peer[1] != dirs[1]:
+                        self.skipped += 1
+                        continue
+                    candidates.append((candidate, peer[0]))
+                    if not git_only:
                         origin = _sync(candidate, peer[0], self.path)
                         if candidate == root:
                             self.origin = origin
                 except _ERRORS:
                     self.skipped += 1
+            if git_activity.enabled():
+                self.activity = git_activity.collect(self.path.with_name("activity.sqlite"), candidates, registered)
         except _ERRORS:
             self.skipped += 1
+            self.activity = {"enabled": False, "warning": "Project indexing unavailable"}
 
-    def query(self, query="", ref="", limit=10, offset=0, *, remote=False):
+    def query(self, query="", ref="", limit=10, offset=0, *, remote=False, prefer_open=False):
         if not isinstance(query, str) or not isinstance(ref, str) or type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Expected text query/ref and limit between 1 and 100")
         if type(offset) is not int or offset < 0:
             raise ValueError("Expected nonnegative offset")
-        result = {"sessions": [], "skipped_worktrees": self.skipped, "enabled": bool(self.path and enabled())}
-        if not result["enabled"] or not self.path.is_file():
+        result = {"sessions": [], "observations": [], "skipped_worktrees": self.skipped,
+                  "enabled": bool(self.path and enabled())}
+        if not result["enabled"]:
             return result
         conditions, params = [], []
         if remote and self.origin:
@@ -254,14 +268,26 @@ class Index:
             conditions.append("ref=?")
             params.append(ref)
         order = "updated DESC,ref"
+        if prefer_open:
+            order = "(json_array_length(data, '$.open_tasks') > 0) DESC," + order
+        match = ""
         if query:
             tokens = list(dict.fromkeys(re.findall(r"[^\W_]{3,}", query[:2048].lower())))
             tokens = [s for s in tokens if s not in {"the","this","for","and","with","from","what","how","can","please"}]
             if not tokens:
                 return result
             conditions.append("handoffs MATCH ?")
-            params.append(" OR ".join('"' + word + '"' for word in tokens[:24]))
+            match = " OR ".join('"' + word + '"' for word in tokens[:24])
+            params.append(match)
             order = "rank," + order
+        if self.activity["enabled"] and (not ref or ref.startswith(("git:", "changes:"))):
+            try:
+                result["observations"] = git_activity.query(self.path.with_name("activity.sqlite"),
+                                                            match, ref, limit, offset)
+            except _ERRORS:
+                result["warning"] = "Git observations unavailable"
+        if not self.path.is_file() or ref.startswith(("git:", "changes:")):
+            return result
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with closing(_connect(self.path)) as db:
             rows = db.execute("SELECT data FROM handoffs" + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
@@ -269,6 +295,7 @@ class Index:
             result["sessions"] = [json.loads(r[0]) for r in rows]
         variants = {}
         for item in result["sessions"]:
+            item["source"] = "agent"
             for keyword, note in item["decisions"].items():
                 variants.setdefault(keyword, set()).add(tuple(sorted(note.items())))
         for item in result["sessions"]:
@@ -283,10 +310,13 @@ class Index:
         try:
             resume = bool(_RESUME.search(prompt))
             topic = _RESUME.sub(" ", prompt).strip()
-            hits = self.query(topic, limit=2, remote=not resume)["sessions"]
-            if not hits and resume:
-                hits = self.query(limit=2)["sessions"]
-            return hits
+            hits = self.query(topic, limit=2, remote=not resume, prefer_open=resume)
+            if resume and topic and not (hits["sessions"] or hits["observations"]):
+                hits = self.query(limit=2, prefer_open=True)
+            observations = hits["observations"]
+            if resume and not topic:
+                observations = [row for row in observations if row["status"] != "historical"]
+            return (hits["sessions"] + observations)[:2]
         except _ERRORS:
             return []
 
@@ -298,14 +328,15 @@ def resume(root, max_tokens):
     if type(max_tokens) is not int or not 1 <= max_tokens <= work.MAX_HANDOFF_TOKENS:
         raise ValueError("Invalid handoff token budget")
     try:
-        recent = Index(Path(root).resolve()).query(limit=1, remote=True)["sessions"]
+        result = Index(Path(root).resolve()).query(limit=1, remote=True, prefer_open=True)
+        recent = result["sessions"] or [r for r in result["observations"] if r["status"] != "historical"]
     except _ERRORS:
         return {"status": "none", "candidates": [], "warning": "Project handoffs unavailable"}
     if not recent:
         return {"status": "none", "candidates": []}
     row = recent[0]
     pointer = "kge_project_sessions ref=" + row["ref"]
-    payload = {"status": row["status"], "branch": row["branch"] or row["worktree"],
+    payload = {"source": row["source"], "status": row["status"], "branch": row["branch"] or row["worktree"],
                "goal": row["summary"], "next_action": row["next_action"], "expand": pointer,
                "warning": "Historical handoff. Recheck files and tests in this worktree."}
     text, truncated, _ = work._fit_handoff_yaml(payload, max_tokens, pointer)

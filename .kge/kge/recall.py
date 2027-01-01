@@ -585,6 +585,8 @@ def _format_session_pointer(item):
     if item.get("ref"):
         pointer = {"ref": item["ref"], "branch": item["branch"] or item["worktree"],
                    "status": item["status"], "expand": "kge_project_sessions"}
+        if item.get("source") == "git":
+            pointer["source"] = "git"
         if item.get("verify_decisions"):
             pointer["verify_decisions"] = item["verify_decisions"][:2]
         if item.get("next_action"):
@@ -748,7 +750,8 @@ def recall(
         return estimated_tokens(yaml_store.dump(packet, compact=True)) <= max_tokens
 
     # Reserve a handoff before fuzzy matches consume the budget on resume.
-    if session_pointers and project_history and not tier0:
+    if (session_pointers and project_history and not tier0
+            and (not found or session_pointers[0].get("source") != "git")):
         packet["history"] = [_format_session_pointer(session_pointers[0])]
         if fits():
             session_pointers = session_pointers[1:]
