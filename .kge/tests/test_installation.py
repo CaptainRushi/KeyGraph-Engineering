@@ -343,7 +343,10 @@ class InstallationTests(unittest.TestCase):
         self.mcp(checkpoint(revision=1, next_step="Recheck progress"))
         cx = sqlite3.connect(self.root / ".kge" / "memory.sqlite")
         self.addCleanup(cx.close)
-        self.assertEqual(cx.execute("SELECT session_id,status FROM session_records").fetchall(), [(sid, "active")])
+        self.assertEqual(cx.execute("SELECT session_id,status FROM session_records").fetchall(), [(sid, "paused")])
+        self.assertEqual(cx.execute("SELECT agent,incomplete_flag FROM session_records").fetchone(), ("mcp", 1))
+        self.mcp(checkpoint(revision=2, status="done"))
+        self.assertEqual(cx.execute("SELECT status,incomplete_flag FROM session_records").fetchone(), ("completed", 0))
         self.assertEqual(cx.execute("SELECT DISTINCT session_id FROM checkpoint_revisions").fetchall(), [(sid,)])
 
     def test_stop_keeps_observed_progress_without_raw_tool_text(self):
@@ -390,3 +393,112 @@ class InstallationTests(unittest.TestCase):
         self.addCleanup(cx.close)
         self.assertEqual(cx.execute("SELECT summary FROM session_records WHERE session_id=?", (sid,)).fetchone(),
                          ("Use bounded retries",))
+
+    def linked_projects(self):
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.root, check=True)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "Base")
+        first, second = self.directory / "first tree", self.directory / "second tree"
+        git("worktree", "add", "-qb", "first", str(first))
+        git("worktree", "add", "-qb", "second", str(second))
+        return first, second
+
+    def test_project_sessions_survive_removal_and_disambiguate_same_id(self):
+        first, second = self.linked_projects()
+        self.cli("save", "billing", "--ok", "Use cents", "--session-id", "same", cwd=first)
+        self.cli("save", "billing", "--ok", "Use decimal", "--session-id", "same", cwd=second)
+        self.cli("work-save", "conversion", cwd=first, payload=json.dumps({
+            "session_id": "same", "goal": "Verify conversion", "next_step": "Check exchange rates"}))
+        subprocess.run(["git", "worktree", "remove", "--force", str(first)], cwd=self.root, check=True)
+        init = json.loads(self.cli("init").stdout)
+        self.assertEqual(len(init["project_sessions"]["recent"]), 2)
+        history = json.loads(self.cli("project-sessions", "--query", "billing").stdout)
+        self.assertEqual(history["skipped_worktrees"], 0)
+        rows = history["sessions"]
+        self.assertEqual({r["branch"] for r in rows}, {"first", "second"})
+        self.assertEqual(len({r["ref"] for r in rows}), 2)
+        old = next(r for r in rows if r["branch"] == "first")
+        self.assertEqual(old["next_action"], "Check exchange rates")
+        self.assertEqual(old["agent"], "cli")
+        self.assertEqual(old["verify_decisions"], ["billing"])
+        self.assertEqual(old["decisions"]["billing"]["ok"], "Use cents")
+        handoff = json.loads(self.cli("resume", "--handoff").stdout)
+        self.assertEqual(handoff["status"], "project_history")
+        self.assertIn("exchange rates", handoff["handoff_yaml"])
+        recalled = self.cli("kge_recall", "continue conversion", cwd=second).stdout
+        self.assertIn("Check exchange rates", recalled)
+        self.assertIn(old["ref"], recalled)
+        expanded, = self.mcp(("tools/call", {"name": "kge_project_sessions", "arguments": {"ref": old["ref"]}}))
+        self.assertEqual(expanded["structuredContent"]["sessions"][0]["ref"], old["ref"])
+        self.assertEqual(expanded["structuredContent"]["sessions"][0]["next_action"], old["next_action"])
+        self.assertEqual(json.loads(self.cli("sessions").stdout)["sessions"], [])
+        self.assertEqual(json.loads((self.root / ".kge" / "memory.yaml").read_text())["sessions"], {})
+        self.env["KGE_SHARED_MEMORY"] = "0"
+        self.assertEqual(json.loads(self.cli("project-sessions").stdout)["sessions"], [])
+        self.assertNotIn("exchange rates", self.cli("kge_recall", "continue conversion").stdout)
+
+    def test_project_backfill_privacy_relabel_and_delete(self):
+        first, second = self.linked_projects()
+        self.env["KGE_SHARED_MEMORY"] = "0"
+        self.cli("save", "billing", "--ok", "Unique conversion", "--session-id", "old", cwd=first)
+        self.cli("save", "rounding", "--ok", "Forget this", "--session-id", "forget", cwd=first)
+        for label in ("private", "worktree-only"):
+            self.cli("save", label, "--ok", "Never share this", "--label", label, cwd=first)
+        self.env.pop("KGE_SHARED_MEMORY")
+        baseline = json.loads(self.cli("project-sessions", cwd=second).stdout)
+        self.assertEqual({r["session_id"] for r in baseline["sessions"]}, {"old", "forget"})
+        self.assertIn("Unique conversion", self.cli("kge_recall", "conversion", cwd=second).stdout)
+        self.cli("label", "billing", "add", "private", cwd=first)
+        self.cli("session-delete", "forget", "--confirm", cwd=first)
+        self.assertEqual(json.loads(self.cli("project-sessions", cwd=second).stdout)["sessions"], [])
+        self.assertNotIn("Never share", self.cli("kge_recall", "resume", cwd=second).stdout)
+
+    def test_antigravity_install_and_worktree_selection(self):
+        first, second = self.linked_projects()
+        config = self.directory / "mcp_config.json"
+        original = b'\xef\xbb\xbf{"other":1,"mcpServers":{"existing":{"command":"keep"}}}'
+        config.write_bytes(original)
+        args = ("setup", "antigravity", "--install", "--config", str(config))
+        result = json.loads(self.cli(*args).stdout)
+        self.assertTrue(result["changed"])
+        self.assertEqual(Path(result["backup"]).read_bytes(), original)
+        installed = json.loads(config.read_bytes())
+        self.assertEqual(installed["other"], 1)
+        self.assertEqual(installed["mcpServers"]["existing"]["command"], "keep")
+        server = installed["mcpServers"]["kge"]
+        self.assertIn("--auto-worktree", server["args"])
+        self.assertFalse(json.loads(self.cli(*args).stdout)["changed"])
+        config.write_text("{invalid")
+        self.assertNotEqual(self.cli(*args, check=False).returncode, 0)
+        self.assertEqual(config.read_text(), "{invalid")
+
+        def request(name, **args):
+            return json.dumps({"id": 1, "jsonrpc": "2.0", "method": "tools/call",
+                               "params": {"name": name, "arguments": args}}) + "\n"
+
+        calls = (request("kge_init") + request("kge_init", worktree=str(second)) +
+                 request("kge_save", keyword="units", ok="Use cents → decimal") +
+                 request("kge_init", worktree=str(first)) + request("kge_init", worktree=str(self.directory)))
+        response = self.run_module("mcp_server", "--auto-worktree", "--root", str(self.root), cwd=first, payload=calls)
+        one, two, saved, locked, rejected = [json.loads(line)["result"] for line in response.stdout.splitlines()]
+        self.assertEqual(one["structuredContent"]["root"], str(first))
+        self.assertEqual(two["structuredContent"]["root"], str(second))
+        self.assertEqual(saved["structuredContent"]["ok"], "Use cents → decimal")
+        self.assertTrue(locked["isError"] and rejected["isError"])
+        self.assertFalse((self.directory / ".kge").exists())
+        self.assertEqual(json.loads(self.cli("project-sessions").stdout)["sessions"][0]["agent"], "mcp")
+
+    def test_doctor_checks_actual_legacy_data_and_encoding(self):
+        self.cli("save", "encoding", "--ok", "Converted â†’ result")
+        before = (self.root / ".kge" / "memory.yaml").read_bytes()
+        doctor = json.loads(self.cli("doctor").stdout)
+        self.assertFalse(doctor["legacy_import"]["pending"])
+        self.assertEqual(doctor["encoding_issues"], [{"file": "memory.yaml", "keyword": "encoding", "field": "ok"}])
+        self.assertEqual((self.root / ".kge" / "memory.yaml").read_bytes(), before)
+        cx = sqlite3.connect(self.root / ".kge" / "memory.sqlite")
+        self.addCleanup(cx.close)
+        cx.execute("INSERT INTO sessions VALUES ('old', '', 'Old session', 0, 1, '*')")
+        cx.commit()
+        self.assertTrue(json.loads(self.cli("doctor").stdout)["legacy_import"]["pending"])
+        self.cli("migrate-legacy")
+        self.assertFalse(json.loads(self.cli("doctor").stdout)["legacy_import"]["pending"])

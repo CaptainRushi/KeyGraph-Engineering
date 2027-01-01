@@ -2,7 +2,7 @@
 
 from collections import Counter, deque
 from functools import lru_cache
-from hashlib import sha1
+from hashlib import blake2s, sha1
 import json
 import math
 from pathlib import Path, PurePosixPath
@@ -393,6 +393,22 @@ def _match(memory, prompt, *, semantic_hits=None):
     return seeds, tier0
 
 
+class RankingCache:
+    """Retain only the last lexical ranking. Always recheck live anchors and receipts."""
+    def __init__(self):
+        self.previous = None
+
+    def match(self, memory, prompt):
+        identity = (blake2s(prompt.encode("utf-8", errors="replace")).digest(),
+                    tuple(memory["keywords"].items()), tuple(memory["aliases"].items()))
+        previous = self.previous
+        if previous and previous[0] == identity:
+            return previous[1]
+        result = _match(memory, prompt)
+        self.previous = identity, result
+        return result
+
+
 def _traverse(keywords, seeds, *, max_results=MAX_RESULTS, superseded=()):
     found = dict.fromkeys(seeds)
     queue = deque((key, 0) for key in seeds)
@@ -426,7 +442,8 @@ def anchor_status(node, root, *, hashes=None, anchored_files=None):
     if filename not in hashes:
         need_lines = bool(window) or (anchored_files is not None and filename in anchored_files)
         hashes[filename] = file_snapshot(
-            root, where, lines_needed=need_lines, expected_hash=node["hash"] if single_anchor else None,
+            root, where, lines_needed=need_lines,
+            expected_hash=node["hash"] if single_anchor else (anchored_files or {}).get(filename),
         )
     digest, lines = hashes[filename]
     if digest == node["hash"]:
@@ -565,6 +582,16 @@ def _format_session_pointer(item):
         return {"id": target, "expand": tool}
     if not isinstance(item, dict):
         return None
+    if item.get("ref"):
+        pointer = {"ref": item["ref"], "branch": item["branch"] or item["worktree"],
+                   "status": item["status"], "expand": "kge_project_sessions"}
+        if item.get("verify_decisions"):
+            pointer["verify_decisions"] = item["verify_decisions"][:2]
+        if item.get("next_action"):
+            pointer["next"] = item["next_action"][:96]
+        if item.get("summary"):
+            pointer["summary"] = item["summary"][:100]
+        return pointer
     entry = {}
     sid = item.get("session_id") or item.get("session") or ""
     eid = item.get("event_id") or item.get("event") or ""
@@ -618,7 +645,12 @@ def _check_stale_deps(root, *, cx=None):
             cx.close()
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=1024)
+def _wire_cost(wire):
+    return estimated_tokens(wire)
+
+
+@lru_cache(maxsize=1024)
 def _compact_cost(wire):
     """Cache the exact YAML cost of a short candidate, never a lookup or anchor status."""
     return estimated_tokens(yaml_store.dump(json.loads(wire), compact=True))
@@ -636,6 +668,9 @@ def recall(
     match_all=False,
     session_pointers=None,
     include_history=False,
+    project_history=None,
+    ranking=None,
+    connection=None,
 ):
     if not isinstance(prompt, str):
         raise ValueError("Expected a text prompt")
@@ -650,6 +685,8 @@ def recall(
     cleaned_prompt = CONTRACT_DIRECTIVE.sub(" ", cleaned_prompt)
     explicit_labels = tuple(labels.clean_labels(label_filter, strict=False)) if label_filter else ()
     required_labels = tuple(dict.fromkeys((*inline_labels, *explicit_labels)))
+    if project_history and not required_labels:
+        session_pointers = project_history.recall(cleaned_prompt)
     filtered_memory = _filter_memory(memory, required_labels, match_all=match_all)
     keywords, sessions = filtered_memory["keywords"], filtered_memory["sessions"]
 
@@ -663,16 +700,19 @@ def recall(
             [(k, s) for k, s in semantic_hits if k in keywords]
             if semantic_hits is not None else None
         )
-        seeds, tier0 = _match(filtered_memory, cleaned_prompt, semantic_hits=filtered_semantic)
+        if ranking is not None and filtered_semantic is None:
+            seeds, tier0 = ranking.match(filtered_memory, cleaned_prompt)
+        else:
+            seeds, tier0 = _match(filtered_memory, cleaned_prompt, semantic_hits=filtered_semantic)
 
     superseded = _superseded_info(keywords)
-    with_db = _open_readonly_db(root) if seeds else None
+    with_db = (connection or _open_readonly_db(root)) if seeds else None
     try:
         if with_db is not None:
             superseded.update(_superseded_from_revisions(with_db, seeds))
         stale_deps = bool(seeds) and _check_stale_deps(root, cx=with_db)
     finally:
-        if with_db is not None:
+        if with_db is not None and with_db is not connection:
             with_db.close()
     explicit = set(tier0)
     seeds = [key for key in seeds if key not in superseded or key in explicit]
@@ -701,16 +741,27 @@ def recall(
 
     def fits():
         wire = json.dumps(packet, ensure_ascii=False)
-        if "'" not in wire and estimated_tokens(wire) <= max_tokens:
+        if "'" not in wire and (_wire_cost(wire) if len(wire) <= 4096 else estimated_tokens(wire)) <= max_tokens:
             return True
         if len(wire) <= 4096:
             return _compact_cost(wire) <= max_tokens
         return estimated_tokens(yaml_store.dump(packet, compact=True)) <= max_tokens
 
+    # Reserve a handoff before fuzzy matches consume the budget on resume.
+    if session_pointers and project_history and not tier0:
+        packet["history"] = [_format_session_pointer(session_pointers[0])]
+        if fits():
+            session_pointers = session_pointers[1:]
+        else:
+            del packet["history"]
     words = _terms(cleaned_prompt, use_concepts=use_concepts)
     selected = {key: _display_notes(keywords[key], words, use_concepts=use_concepts) for key in found}
-    anchored_files = {db.file_part(node["where"]) for _, _, node in selected.values()
-                      if node.get("where") and node.get("window_hash")}
+    anchored_files = {}
+    for _, _, node in selected.values():
+        if node.get("where") and node.get("window_hash"):
+            filename = db.file_part(node["where"])
+            if anchored_files.setdefault(filename, node.get("hash")) != node.get("hash"):
+                anchored_files[filename] = None  # Multiple expected versions need line relocation.
     tier0_set = set(tier0)
     explicit_keys = [key for key in found if key in tier0_set]
     other_keys = [key for key in found if key not in tier0_set]

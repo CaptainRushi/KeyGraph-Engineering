@@ -1340,16 +1340,22 @@ def _pending_legacy_summary(root, cx=None):
         "pending": False,
     }
     # Initialization creates valid empty stores before the first note.
+    yaml_keys, yaml_sessions, suspect = set(), set(), []
+    summary["encoding_issues"] = suspect
     yaml_pending = summary["yaml_present"]
     if yaml_pending:
         try:
             from . import yaml_store
 
             store = yaml_store.Store(kge_dir, root=root)
-            yaml_pending = any(
-                data["keywords"] or data["sessions"]
-                for data in (store.load(), store.load(archive=True))
-            )
+            for name, data in zip(YAML_NAMES, store.load_pair()):
+                yaml_keys.update(data["keywords"])
+                yaml_sessions.update(data["sessions"])
+                for key, node in data["keywords"].items():
+                    for field in ("ok", "fail"):
+                        if re.search(r"â[†€]|Ã[\x80-\xbf]|Â[\x80-\xbf]|\ufffd", node.get(field, "")):
+                            suspect.append({"file": name, "keyword": key, "field": field})
+            yaml_pending = bool(yaml_keys or yaml_sessions)
         except (ImportError, OSError, ValueError):
             pass  # Leave unrecognized legacy data flagged for review.
     if not sqlite_path.is_file() or sqlite_path.is_symlink():
@@ -1377,12 +1383,32 @@ def _pending_legacy_summary(root, cx=None):
         summary["verification_history"] = count("verification_history")
         summary["nodes"] = count("nodes")
         summary["memory_revisions"] = count("memory_revisions")
+
+        def missing(old, new, join, condition="1"):
+            if old not in tables:
+                return False
+            if new not in tables:
+                return bool(count(old))
+            return active_cx.execute(
+                f"SELECT 1 FROM {old} a WHERE {condition} AND NOT EXISTS "
+                f"(SELECT 1 FROM {new} b WHERE {join}) LIMIT 1"
+            ).fetchone() is not None
+
+        if yaml_keys or yaml_sessions:
+            if "memory_revisions" in tables:
+                yaml_keys.difference_update(r[0] for r in active_cx.execute(
+                    "SELECT DISTINCT keyword FROM memory_revisions WHERE store='yaml'"))
+            if "session_records" in tables:
+                yaml_sessions.difference_update(r[0] for r in active_cx.execute("SELECT session_id FROM session_records"))
+            yaml_pending = bool(yaml_keys or yaml_sessions)
         summary["pending"] = (
-            (summary["legacy_sessions"] > 0 and summary["session_records"] == 0)
-            or (summary["work_checkpoints"] > 0 and summary["checkpoint_revisions"] == 0)
-            or (summary["check_receipts"] > 0 and summary["verification_history"] == 0)
-            or (summary["nodes"] > 0 and summary["memory_revisions"] == 0)
-            or yaml_pending
+            yaml_pending or missing("sessions", "session_records", "b.session_id=a.session_id")
+            or missing("work_checkpoints", "checkpoint_revisions",
+                       "b.scope=a.scope AND b.task=a.task AND b.revision=a.revision")
+            or missing("check_receipts", "verification_history",
+                       "b.scope=a.scope AND b.task=a.task AND b.invocation=a.invocation AND b.finished=a.finished")
+            or missing("nodes", "memory_revisions", "b.keyword=a.slug AND b.store='sqlite'",
+                       "a.slug NOT LIKE 'hint:%'")
         )
         return summary
     finally:
@@ -1472,6 +1498,8 @@ def doctor(root, cx=None):
     gitignore = _check_gitignore(root)
     artifacts = _check_artifacts(kge_dir, backups_dir, now)
     legacy = _pending_legacy_summary(root, cx=cx)
+    if legacy["encoding_issues"]:
+        recommendations.append("Possible UTF-8 mojibake in YAML notes. Review encoding_issues before editing.")
 
     if backup_error:
         recommendations.append(f"Inspect backup storage error: {backup_error}")
@@ -1563,6 +1591,7 @@ def doctor(root, cx=None):
         "permissions": permissions,
         "gitignore": gitignore,
         "artifacts": artifacts,
+        "encoding_issues": legacy.pop("encoding_issues"),
         "legacy_import": legacy,
         "recommendations": recommendations,
         "deletion_policy_note": DELETION_POLICY_NOTE,

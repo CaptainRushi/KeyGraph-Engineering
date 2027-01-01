@@ -277,6 +277,11 @@ def save(cx, root, task, *, goal=None, progress=None, next_step=None, blockers=N
                 json.dumps(rev_refs, ensure_ascii=True),
                 now,
             ))
+        if completion == "open" and owner and _has_table(cx, "session_records"):
+            cx.execute(
+                "UPDATE session_records SET status='paused', incomplete_flag=1, ended_at=NULL, "
+                "updated_at=? WHERE session_id=? AND status='completed'", (now, owner)
+            )
         if completion == "done" and owner and _has_table(cx, "session_records"):
             other_open = cx.execute(
                 "SELECT 1 FROM work_checkpoints WHERE session_id=? AND status='open' "
@@ -285,8 +290,8 @@ def save(cx, root, task, *, goal=None, progress=None, next_step=None, blockers=N
             ).fetchone()
             if other_open is None:
                 cx.execute(
-                    "UPDATE session_records SET status='completed', ended_at=COALESCE(ended_at, ?), "
-                    "incomplete_flag=0, updated_at=? WHERE session_id=? AND status='active'",
+                    "UPDATE session_records SET status='completed', ended_at=?, "
+                    "incomplete_flag=0, updated_at=? WHERE session_id=? AND status IN ('active','paused','interrupted')",
                     (now, now, owner),
                 )
 
@@ -319,6 +324,9 @@ def save(cx, root, task, *, goal=None, progress=None, next_step=None, blockers=N
             recorder = getattr(capture, "record_capture_failure", None)
             if recorder is not None:
                 recorder(cx, root, owner, "checkpoint", exc)
+    if owner:
+        from . import project_sessions
+        project_sessions.publish(root)
     return {"task": task, "status": completion, "revision": version}
 
 

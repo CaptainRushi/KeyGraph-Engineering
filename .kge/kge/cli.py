@@ -56,7 +56,7 @@ CHECK_STATUS = "KGE_CHECK_EXIT="
 PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 HOOKS = ("hook-session-start", "hook-pre-prompt", "hook-post-tool", "hook-stop")
 HISTORY_COMMANDS = (
-    "sessions", "search", "session-search", "resume", "session-resume",
+    "project-sessions", "sessions", "search", "session-search", "resume", "session-resume",
     "timeline", "session-timeline", "session", "session-get", "session-expand",
     "session-delete", "history", "memory-history", "health", "memory-health",
     "backup", "backup-list", "backup-validate", "restore", "doctor", "migrate-legacy",
@@ -617,7 +617,8 @@ def _cli_resume(cx, root, target, *, handoff=False, max_tokens=280, revision=Non
     if target is None:
         candidates = work.list_open_sessions(cx, root, all_branches=all_branches)
         if not candidates:
-            return {"status": "none", "candidates": []}
+            from . import project_sessions
+            return project_sessions.resume(root, max_tokens)
         if len(candidates) > 1:
             return {
                 "status": "multiple",
@@ -718,7 +719,12 @@ def history_main(command, arguments):
     parser = argparse.ArgumentParser(prog=prog, description=f"KGE {prog} command")
     parser.add_argument("--root", type=Path, default=None)
 
-    if command == "sessions":
+    if command == "project-sessions":
+        parser.add_argument("--query", default="")
+        parser.add_argument("--ref", default="")
+        parser.add_argument("--limit", type=int, default=10)
+        parser.add_argument("--offset", type=int, default=0)
+    elif command == "sessions":
         parser.add_argument("--status", choices=db.SESSION_STATUSES)
         parser.add_argument("--agent")
         parser.add_argument("--branch")
@@ -802,7 +808,10 @@ def history_main(command, arguments):
     exit_code = 0
     try:
         root = args.root.resolve() if args.root is not None else _default_root()
-        if command == "backup":
+        if command == "project-sessions":
+            from . import project_sessions
+            result = project_sessions.Index(root).query(args.query, args.ref, args.limit, args.offset)
+        elif command == "backup":
             from . import backup
 
             result = backup.create_backup(
