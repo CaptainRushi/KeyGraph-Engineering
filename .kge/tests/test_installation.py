@@ -502,3 +502,153 @@ class InstallationTests(unittest.TestCase):
         self.assertTrue(json.loads(self.cli("doctor").stdout)["legacy_import"]["pending"])
         self.cli("migrate-legacy")
         self.assertFalse(json.loads(self.cli("doctor").stdout)["legacy_import"]["pending"])
+
+    def test_rules_install_check_and_update_preserve_other_instructions(self):
+        agents = self.root / "AGENTS.md"
+        claude = self.root / "CLAUDE.md"
+        prior = "\ufeff# Café\r\n\r\nKeep the project conventions.\r\n".encode()
+        agents.write_bytes(prior)
+        claude.write_bytes(b"# Our guidelines\nNo final newline")
+        if os.name == "posix":
+            claude.chmod(0o640)
+        expected = {
+            "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md",
+            ".cursor/rules/kge.mdc", ".agents/rules/kge.md", ".windsurf/rules/kge.md",
+            ".clinerules/kge.md", ".roo/rules/kge.md", ".kiro/steering/kge.md", ".amazonq/rules/kge.md",
+        }
+        check = self.cli("setup", "rules", "--check", check=False)
+        self.assertEqual(check.returncode, 1)
+        self.assertEqual(json.loads(check.stdout)["files"]["GEMINI.md"], "missing")
+        self.assertFalse((self.root / ".kge").exists())
+        self.assertEqual(agents.read_bytes(), prior)
+        self.cli("save", "invoice", "--ok", "Keep amounts in integer cents")
+        memory = self.root / ".kge/memory.yaml"
+        snapshot = memory.read_bytes()
+        report = json.loads(self.cli("setup", "rules", "--install").stdout)
+        self.assertEqual(report["root"], str(self.root))
+        self.assertEqual(set(report["files"]), expected)
+        self.assertEqual(report["changed"], len(expected))
+        self.assertEqual(report["files"]["CLAUDE.md"], "updated")
+        self.assertTrue(agents.read_bytes().startswith(prior))
+        self.assertNotIn(b"\n", agents.read_bytes().replace(b"\r\n", b""))
+        self.assertTrue(claude.read_bytes().startswith(b"# Our guidelines\nNo final newline\n\n"))
+        if os.name == "posix":
+            self.assertEqual(claude.stat().st_mode & 0o777, 0o640)
+        for name in expected:
+            text = (self.root / name).read_text(encoding="utf-8")
+            for phrase in (".kge/", "session start", "switching worktrees", "kge_init", "kge_recall",
+                           "kge_session_resume", "kge_project_sessions", "kge_work_save", "kge_compress_session"):
+                self.assertIn(phrase, text)
+            self.assertEqual(text.count("<!-- kge:begin -->"), 1)
+            self.assertNotIn(str(self.root), text)
+            self.assertNotIn("integer cents", text)
+        before = {f: (self.root / f).stat().st_mtime_ns for f in expected}
+        self.assertEqual(json.loads(self.cli("init", "--install-rules").stdout)["agent_rules"]["changed"], 0)
+        self.cli("setup", "rules", "--check")
+        self.assertEqual({f: (self.root / f).stat().st_mtime_ns for f in expected}, before)
+        self.assertEqual(memory.read_bytes(), snapshot)
+        current = claude.read_bytes()
+        claude.write_bytes(current.replace(b"session start", b"older version") + b"\n## Team notes\n")
+        self.assertEqual(self.cli("setup", "rules", "--check", check=False).returncode, 1)
+        updated = json.loads(self.cli("setup", "rules", "--install").stdout)
+        self.assertEqual(updated["changed"], 1)
+        self.assertEqual(claude.read_bytes(), current + b"\n## Team notes\n")
+
+    def test_rules_explicit_targets_and_legacy_layouts(self):
+        self.cli("init")
+        self.assertFalse((self.root / "AGENTS.md").exists())
+        (self.root / ".agent/rules").mkdir(parents=True)
+        (self.root / ".clinerules").write_text("Existing Cline rule\n")
+        args = ("setup", "rules", "--agent", "codex", "--agent", "opencode", "--agent", "cline",
+                "--agent", "antigravity", "--agent", "cursor", "--root", str(self.root))
+        result = json.loads(self.cli(*args, "--install", cwd=self.directory).stdout)
+        self.assertEqual(set(result["files"]), {"AGENTS.md", ".clinerules", ".agent/rules/kge.md",
+                                                ".cursor/rules/kge.mdc"})
+        self.assertTrue((self.root / ".clinerules").read_text().startswith("Existing Cline rule"))
+        self.assertTrue((self.root / ".agent/rules/kge.md").read_text().startswith("---\ntrigger: always_on\n---"))
+        self.assertTrue((self.root / ".cursor/rules/kge.mdc").read_text().startswith("---\nalwaysApply: true\n---"))
+        self.assertFalse((self.root / "GEMINI.md").exists())
+        self.cli(*args, "--check", cwd=self.directory)
+
+    def test_rules_preflight_rejects_invalid_files_before_editing(self):
+        gemini = self.root / "GEMINI.md"
+        for data in (b"<!-- kge:begin -->\n", b"<!-- kge:end -->\n<!-- kge:begin -->",
+                     b"<!-- kge:begin -->\n<!-- kge:begin -->\n<!-- kge:end -->", b"\xff\x00"):
+            gemini.write_bytes(data)
+            self.assertNotEqual(self.cli("setup", "rules", "--install", check=False).returncode, 0)
+            self.assertEqual(gemini.read_bytes(), data)
+            self.assertFalse((self.root / "AGENTS.md").exists())
+        gemini.write_text("Existing configuration")
+        cursor = self.root / ".cursor/rules/kge.mdc"
+        cursor.parent.mkdir(parents=True)
+        cursor.write_text("---\nalwaysApply: false\n---\nCustom\n")
+        self.assertNotEqual(self.cli("init", "--install-rules", check=False).returncode, 0)
+        self.assertFalse((self.root / "AGENTS.md").exists())
+        self.assertIn("alwaysApply: false", cursor.read_text())
+
+    @unittest.skipIf(os.name == "nt", "Creating symlinks may require elevation")
+    def test_rules_refuse_linked_files_and_directories(self):
+        outside = self.directory / "outside"
+        outside.mkdir()
+        file = outside / "rule.md"
+        file.write_bytes(b"Private instructions")
+        (self.root / "CLAUDE.md").symlink_to(file)
+        (self.root / ".cursor").symlink_to(outside, target_is_directory=True)
+        for agent in ("claude", "cursor"):
+            response = self.cli("setup", "rules", "--install", "--agent", agent, check=False)
+            self.assertNotEqual(response.returncode, 0)
+            self.assertIn("linked rule path", response.stderr)
+        self.assertEqual(file.read_bytes(), b"Private instructions")
+        self.assertFalse((outside / "rules").exists())
+
+    def test_rules_mcp_opt_in_and_fresh_checkout_recall(self):
+        def init(**options):
+            return "tools/call", {"name": "kge_init", "arguments": options}
+        hello, normal, invalid = self.mcp(("initialize", {}), init(), init(install_rules="false"))
+        self.assertIn(".kge/", hello["instructions"])
+        self.assertIn("kge_project_sessions", hello["instructions"])
+        self.assertNotIn("agent_rules", normal["structuredContent"])
+        self.assertTrue(invalid["isError"])
+        self.assertFalse((self.root / "CLAUDE.md").exists())
+        installed, = self.mcp(init(install_rules=True))
+        files = installed["structuredContent"]["agent_rules"]["files"]
+        self.assertIn("CLAUDE.md", files)
+        self.cli("save", "billing", "--ok", "Use whole cents for billing")
+        subprocess.run(["git", "add", "--", *files], cwd=self.root, check=True)
+        first, _ = self.linked_projects()
+        self.assertFalse((first / ".kge").exists())
+        self.cli("setup", "rules", "--check", cwd=first)
+        self.assertFalse((first / ".kge").exists())
+        info = json.loads(self.cli("init", cwd=first).stdout)
+        self.assertEqual(Path(info["root"]), first)
+        self.assertEqual(Path(info["shared_memory_root"]), self.root)
+        self.assertTrue((first / ".kge/memory.yaml").is_file())
+        self.assertIn("whole cents", self.cli("kge_recall", "billing", cwd=first).stdout)
+        self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=first), b"")
+
+    def test_startup_probe_is_read_only_and_generated_mcp_follows_checkout(self):
+        start = ("initialize", {})
+        hello, = self.mcp(start)
+        self.assertIn("no .kge/", hello["instructions"])
+        store = self.root / ".kge"
+        self.assertFalse(store.exists())
+        store.mkdir()
+        (store / "memory.sqlite").touch()
+        hello, = self.mcp(start)
+        self.assertIn("incomplete .kge/", hello["instructions"])
+        self.assertEqual(list(store.iterdir()), [store / "memory.sqlite"])
+        self.assertEqual((store / "memory.sqlite").stat().st_size, 0)
+        first, _ = self.linked_projects()
+        generated = json.loads(self.cli("setup", "claude").stdout)["mcpServers"]["kge"]
+        hello, = self.mcp(start)
+        self.assertIn("expected .kge/ files", hello["instructions"])
+        events = [start, ("tools/call", {"name": "kge_init", "arguments": {"worktree": str(first)}})]
+        wire = "".join(json.dumps(dict(jsonrpc="2.0", method=m, params=p, id=i)) + "\n"
+                       for i, (m, p) in enumerate(events))
+        response = subprocess.run([generated["command"], *generated["args"]], input=wire, text=True,
+                                  env=self.env, cwd=first, check=True, capture_output=True, timeout=10)
+        hello, initialized = [json.loads(line)["result"] for line in response.stdout.splitlines()]
+        self.assertIn("primary checkout has .kge/", hello["instructions"])
+        self.assertEqual(initialized["structuredContent"]["root"], str(first))
+        self.assertTrue((first / ".kge/memory.yaml").exists())
+        self.assertFalse((first / "CLAUDE.md").exists())

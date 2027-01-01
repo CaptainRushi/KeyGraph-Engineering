@@ -89,6 +89,39 @@ KGE creates the following local files and registers them in Git’s local exclus
 
 Client setup, first recall, note or checkpoint saves, co-change sync and direct Graphify imports also prepare missing memory files in a Git checkout. The initial YAML contains empty sections until a real save. Listing MCP tools or printing `kge setup rules` leaves the checkout untouched.
 
+### Remember KGE at session and worktree startup
+
+To make KGE part of the project's coding instructions, run this once in the main checkout.
+
+```sh
+kge init --install-rules
+kge setup rules --check
+```
+
+With MCP, ask your agent to **install KGE project instructions for all coding agents**. It can call `kge_init` with `install_rules: true` and the absolute `worktree` path. Ordinary initialization keeps instruction files unchanged.
+
+The rules ask agents to check `.kge/` on session start and resume, before creating or switching worktrees, and again in the destination checkout. Agents initialize missing stores, verify the root, recall relevant context before edits and save progress before leaving. The MCP handshake checks for local storage without creating files or reading saved notes. Each client controls when it loads instructions and calls tools.
+
+**Review and commit the instruction files** so new worktrees based on that commit inherit them. Older branches need the same commit or a separate installation. The rules contain no saved sessions, absolute paths or credentials. Keep the local memory files out of Git.
+
+| Agent | Project file |
+| --- | --- |
+| Codex, OpenCode and other AGENTS.md readers | `AGENTS.md` |
+| Claude Code | `CLAUDE.md` |
+| Gemini CLI | `GEMINI.md` |
+| Antigravity | `.agents/rules/kge.md` or the existing legacy `.agent/rules/` directory |
+| GitHub Copilot | `.github/copilot-instructions.md` |
+| Cursor | `.cursor/rules/kge.mdc` |
+| Windsurf | `.windsurf/rules/kge.md` |
+| Cline | `.clinerules/kge.md` or the existing `.clinerules` file |
+| Roo Code | `.roo/rules/kge.md` |
+| Kiro | `.kiro/steering/kge.md` |
+| Amazon Q Developer | `.amazonq/rules/kge.md` |
+
+Use `kge setup rules --install` to refresh all targets without reindexing. Select specific agents with repeatable `--agent` options, for example `kge setup rules --install --agent claude --agent gemini`. Run `kge setup rules` to preview the instructions or copy them into another client's project memory.
+
+KGE maintains one section between `<!-- kge:begin -->` and `<!-- kge:end -->`. Keep custom instructions outside the markers. Installation preserves existing text, skips unchanged files and rejects linked paths, ambiguous markers and incompatible rule triggers. The read-only `--check` returns a nonzero exit code for missing or outdated rules. Use the same `--agent` selection when checking a partial installation.
+
 ### Shared project notes in linked worktrees
 
 KGE detects registered Git worktrees, including those created by Antigravity. Point the client at the worktree where the agent is editing. Check `root` and `shared_memory_root` in the initialization result. A linked worktree can read active and archived keywords, labels and aliases from the primary checkout. Local names take precedence. KGE checks the file anchors against the files the agent is editing. Inherited notes appear with `source: primary` in lookup and recall.
@@ -115,7 +148,7 @@ KGE creates a session ID for each stdio MCP connection. `kge_save` and `kge_comp
 
 A standalone `kge save` creates a completed session. Use `kge save --session-id ID` to associate multiple saves with a known session.
 
-For supported lifecycle hooks, KGE recognizes first-person reports of completed work. When Codex provides no extractable final facts, its Stop hook can still save observed file edits and check results as a worktree-only note. KGE cannot see client activity outside tool calls and configured hooks. For Antigravity, keep the MCP server connected and use `kge setup rules` if your client ignores server instructions to save the final handoff.
+For supported lifecycle hooks, KGE recognizes first-person reports of completed work. When Codex provides no extractable final facts, its Stop hook can still save observed file edits and check results as a worktree-only note. KGE cannot see client activity outside tool calls and configured hooks. For Antigravity, keep the MCP server connected and use `kge setup rules --install --agent antigravity` for a persistent workspace reminder.
 
 ### Connect your coding agent
 
@@ -132,15 +165,15 @@ Open a terminal in the Git project the agent will work on. Run `kge doctor` to c
 | Gemini CLI hooks | `kge setup gemini-hooks` | Project `.gemini/settings.json` |
 | VS Code / Copilot | `kge setup vscode` | Project `.vscode/mcp.json` |
 | OpenCode | `kge setup opencode` | Project `opencode.json` |
-| Agent rules block | `kge setup rules` | `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/kge.mdc` |
+| Project instructions | `kge setup rules --install` | [Session and worktree startup files](#remember-kge-at-session-and-worktree-startup) |
 | Other local stdio MCP clients | `kge setup mcp` | Client's MCP settings. Use the command and argument list it prints. |
 | Terminal-only agents | `kge setup cli` | No client configuration. Run `kge` commands in the project. |
 
 ### Antigravity setup
 
-Run `kge setup antigravity --install` from the main checkout, then restart Antigravity. This installs or replaces the `mcpServers.kge` entry in `~/.gemini/antigravity/mcp_config.json`. KGE preserves other entries, backs up existing settings before a change and rejects malformed JSON. Use `--config PATH` for a custom settings file. Omit `--install` to print a fixed-root snippet.
+Run `kge setup antigravity --install` from the main checkout, then restart Antigravity. This installs or replaces the `mcpServers.kge` entry in `~/.gemini/antigravity/mcp_config.json`. KGE preserves other entries, backs up existing settings before a change and rejects malformed JSON. Use `--config PATH` for a custom settings file. Omit `--install` to print the MCP snippet.
 
-The installed server follows the launch directory within the configured Git project. If the editor starts it outside Git, it defaults to the configured checkout. Before a session write, `kge_init` can select a registered worktree of that project by absolute path. Verify the returned root and reconnect when switching worktrees. Registration enables MCP tool calls. Automatic handoffs depend on the agent saving facts or checkpoints. KGE has no access to unsaved editor chats.
+Generated MCP configurations use `--auto-worktree` to follow the launch directory within the configured Git project. If the editor starts it outside Git, it defaults to the configured checkout. Before a session write, `kge_init` can select a registered worktree of that project by absolute path. Verify the returned root and reconnect when switching worktrees. Registration enables MCP tool calls. Automatic handoffs depend on the agent saving facts or checkpoints. KGE has no access to unsaved editor chats.
 
 Run `kge doctor` to inspect `encoding_issues`. Suspected UTF-8 corruption is reported by file, keyword and field. Review and re-save affected facts to correct them. The diagnostic preserves existing notes.
 

@@ -992,6 +992,7 @@ def main():
     parser.add_argument("--root", type=Path, default=None)
     parser.add_argument("--token-cap", type=int, default=packer.DEFAULT_CAP)
     parser.add_argument("--context-window", type=int)
+    parser.add_argument("--install-rules", action="store_true", help="With init, install project startup instructions")
     parser.add_argument("--idle-seconds", type=float, default=600)
     parser.add_argument("--source-id", help="Stable name for a Graphify import across different export paths")
     parser.add_argument("--kind", default="callers", choices=("callers", "callees", "tests", "impact"))
@@ -1003,6 +1004,8 @@ def main():
     parser.add_argument("--pending", action="append")
     parser.add_argument("--ref", action="append")
     args = parser.parse_intermixed_args()
+    if args.install_rules and args.command != "init":
+        parser.error("Use --install-rules with init")
     try:
         root = args.root.resolve() if args.root is not None else _default_root()
     except (OSError, ValueError) as error:
@@ -1015,7 +1018,8 @@ def main():
         if args.source is not None:
             parser.error("Use --root PATH to select a Git project")
         try:
-            print(json.dumps(onboarding.initialize(project.git_root(root), index=True), indent=2))
+            result = onboarding.initialize(project.git_root(root), index=True, install_rules=args.install_rules)
+            print(json.dumps(result, indent=2))
         except (OSError, ValueError, sqlite3.Error) as error:
             parser.exit(1, f"KGE: {error}\n")
         return 0
