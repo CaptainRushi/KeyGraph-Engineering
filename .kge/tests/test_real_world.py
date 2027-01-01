@@ -35,11 +35,14 @@ def git(*args):
 @contextmanager
 def worktree(directory):
     path = directory / "tree"
-    git("worktree", "add", "--detach", str(path), "HEAD")
+    # The shared index outlives worktree removal. Keep fixtures out of developer memory.
+    primary = directory / "primary"
+    git("clone", "-q", "--no-checkout", "--local", str(ROOT), str(primary))
+    git("-C", str(primary), "worktree", "add", "--detach", str(path), "HEAD")
     try:
         yield path
     finally:
-        git("worktree", "remove", "--force", str(path))
+        git("-C", str(primary), "worktree", "remove", "--force", str(path))
 
 
 def local_transcripts():
@@ -163,6 +166,7 @@ class RealWorld(unittest.TestCase):
 
     def benchmark(self, client, queries):
         client.store.load()
+        self.assertEqual(client.project_sessions.skipped, 0)  # Complete cold worktree discovery.
         original_open = Path.open
         hashed = set()
         allowed_files = {client.root / node["where"].split(":", 1)[0]

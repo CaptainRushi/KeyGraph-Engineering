@@ -74,6 +74,10 @@ def _check_directory(directory, root=None):
         raise ValueError("KGE storage directory must not be a symlink")
     if root is None:
         return
+    # Store.root is already canonical. Validate a direct child with one realpath
+    # walk, including junctions on Windows and changes to parent components.
+    if directory.is_absolute() and directory.parent == root and directory.resolve() == directory:
+        return
     base = Path(root).resolve()
     current = directory
     while current.parent != current:

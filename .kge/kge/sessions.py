@@ -425,6 +425,8 @@ def update_session(cx, root, session_id, *, status=None, goal=None, summary=None
         params.append(sid)
         cx.execute(f"UPDATE session_records SET {', '.join(updates)} WHERE session_id=?", params)
         row = cx.execute("SELECT * FROM session_records WHERE session_id=?", (sid,)).fetchone()
+    from . import project_sessions
+    project_sessions.publish(root)
     return _row_to_session(row)
 
 
@@ -434,12 +436,16 @@ def finish_automatic(root, session_id):
     if database.parent.is_symlink() or database.is_symlink() or not database.is_file():
         return
     with closing(db.connect(root)) as cx, db.durable_write(cx):
-        cx.execute("""
-            UPDATE session_records SET status='completed', ended_at=?
-            WHERE session_id=? AND status='active' AND NOT EXISTS (
-                SELECT 1 FROM work_checkpoints WHERE session_id=? AND status='open'
-            )
-        """, (time.time(), session_id, session_id))
+        pending = cx.execute("SELECT 1 FROM work_checkpoints WHERE session_id=? AND status='open' LIMIT 1",
+                             (session_id,)).fetchone()
+        now = time.time()
+        changed = cx.execute("""
+            UPDATE session_records SET status=?, incomplete_flag=?, ended_at=?, updated_at=?
+            WHERE session_id=? AND status='active'
+        """, ("paused" if pending else "completed", int(bool(pending)), now, now, session_id)).rowcount
+    if changed:
+        from . import project_sessions
+        project_sessions.publish(root)
 
 
 def end_session(cx, root, session_id, *, status="completed", summary="",
@@ -623,7 +629,7 @@ def expand_session(cx, root, target_id, *, event_type=None, limit=_DEFAULT_EVENT
 
 def delete_session(cx, root, session_id, *, confirm=False):
     """Delete a session and its events durably; requires confirm=True."""
-    del root
+    from . import project_sessions
     if confirm is not True:
         raise ValueError("Deleting a session requires confirm=True / --confirm")
     sid = _validate_session_id(session_id)
@@ -645,6 +651,7 @@ def delete_session(cx, root, session_id, *, confirm=False):
         )
         cx.execute("DELETE FROM session_events WHERE session_id=?", (sid,))
         cx.execute("DELETE FROM session_records WHERE session_id=?", (sid,))
+    project_sessions.publish(root, deleted=sid)
     return {"deleted": True, "session_id": sid, "events_deleted": events_deleted}
 
 

@@ -45,9 +45,9 @@ Install the package once and connect it to each Git project where you want memor
 Download the wheel from [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases). From the directory containing the wheel, install it in its own environment with [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/).
 
 ```sh
-pipx install ./keyword_engineering-2.3.3-py3-none-any.whl
+pipx install ./keyword_engineering-2.3.4-py3-none-any.whl
 # Or use uv
-uv tool install ./keyword_engineering-2.3.3-py3-none-any.whl
+uv tool install ./keyword_engineering-2.3.4-py3-none-any.whl
 ```
 
 From a source checkout, use `pipx install .`, `uv tool install .`, or `python -m pip install .` in an activated virtual environment. Use the corresponding tool's uninstall command with the package name `keyword-engineering` to remove the installed commands. Project memory stays in each repository's `.kge/` directory.
@@ -59,7 +59,7 @@ If a Linux non-login shell cannot find KGE after a `uv tool install`, run `expor
 Pull the public KGE image from GitHub Container Registry. Anyone can pull it without signing in.
 
 ```sh
-docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.3
+docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.4
 ```
 
 From the root of a Git project, run `kge doctor` using the container. The bind mount keeps KGE memory in your project directory.
@@ -67,12 +67,12 @@ From the root of a Git project, run `kge doctor` using the container. The bind m
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,source=$PWD,target=/work" \
-  ghcr.io/captainrushi/keygraph-engineering:2.3.3 doctor
+  ghcr.io/captainrushi/keygraph-engineering:2.3.4 doctor
 ```
 
 ### Ask your agent to use KGE
 
-Once KGE is installed and connected to the project's MCP client, tell your agent **“Use KGE for this project.”** The server advertises `kge_init` and instructs the agent to call it with no arguments. Terminal-capable agents can run `kge init` from the checkout instead. The result includes the absolute worktree root so you can check which checkout received the memory.
+Once KGE is installed and connected to the project's MCP client, tell your agent **“Use KGE for this project.”** The server advertises `kge_init` and asks the agent to pass the absolute checkout path in the optional `worktree` field. Terminal-capable agents can run `kge init` from the checkout instead. The result includes the absolute worktree root so you can check which checkout received the memory.
 
 KGE creates the following local files and registers them in Git’s local exclusions. Repeating setup fills in missing files while preserving saved notes and configuration.
 
@@ -93,13 +93,25 @@ Client setup, first recall, note or checkpoint saves, co-change sync and direct 
 
 KGE detects registered Git worktrees, including those created by Antigravity. Point the client at the worktree where the agent is editing. Check `root` and `shared_memory_root` in the initialization result. A linked worktree can read active and archived keywords, labels and aliases from the primary checkout. Local names take precedence. KGE checks the file anchors against the files the agent is editing. Inherited notes appear with `source: primary` in lookup and recall.
 
-Saves in a linked worktree stay local. To make a decision available across worktrees, save it in the primary checkout. A worktree's own YAML can be empty even when recall finds shared notes. Graphs, SQLite pins, semantic indexes, session records, checkpoints, backups and verification receipts stay separate. Independent clones do not share memory.
+### Recall across worktrees in v2.3.4
 
-Label notes `private` or `worktree-only` in the primary checkout to exclude them from shared lookup. Set `KGE_SHARED_MEMORY=0` in the client environment and restart it to disable inherited notes. These controls apply to KGE lookup. They do not restrict filesystem access.
+Run `kge init` once after upgrading, while the existing worktrees are still registered. KGE discovers saved sessions in the main checkout and linked worktrees. Check `project_sessions.recent` and `skipped_worktrees` in the result. New saves publish scrubbed handoffs automatically. The first recall in a new client and `kge project-sessions` also refresh the index.
+
+```sh
+kge project-sessions --limit 10
+kge project-sessions --query "invoice rounding" --offset 0
+kge kge_recall "continue invoice rounding"
+kge resume --handoff
+```
+
+- `kge_recall` includes relevant history within its token budget. Label filters restrict recall to matching notes. If no local unfinished session is available, untargeted `kge resume` and `kge_session_resume` offer the most recent handoff from another worktree.
+- Pass the returned `ref` to `kge_project_sessions` or `kge project-sessions --ref REF`. A worktree identifier distinguishes sessions with identical local IDs. Inspect the source branch, summaries, decisions, open tasks, progress and next steps. When results contain differing notes for a keyword, `verify_decisions` identifies it. Recheck files and tests before relying on a historical handoff.
+- KGE writes the local index to `kge/sessions.sqlite` under the Git common directory and keeps a `kge-origin` identifier in each Git administrative directory. Indexed handoffs survive worktree removal. Earlier deleted worktrees without a saved copy cannot be recovered. Full event logs, pins, graphs, checkpoints, receipts and backups remain local to each checkout. Independent clones have separate indexes.
+- Label notes `private` or `worktree-only` to exclude the associated session from the index and the note from primary lookup. `KGE_SHARED_MEMORY=0` disables project sharing for that process. Restart clients after setting it. Other clients can still discover eligible sessions, so use labels for persistent exclusions. These controls do not restrict filesystem access.
 
 ### Automatic session memory
 
-KGE creates a session ID for each stdio MCP connection. `kge_save` and `kge_compress_session` use it by default and persist the note, session summary and revision during the call. New checkpoints use the connection ID when no owner is supplied. Pin events are also recorded. Use an explicit `session_id` for saves, compression and checkpoints if the client reuses one connection for multiple chats. On a clean disconnect KGE completes the generated session unless it still has open work. Acknowledged notes survive a disconnect even if the client never calls a final save.
+KGE creates a session ID for each stdio MCP connection. `kge_save` and `kge_compress_session` use it by default and persist the note, session summary and revision during the call. New checkpoints use the connection ID when no owner is supplied. Pin events are also recorded. Use an explicit `session_id` for saves, compression and checkpoints if the client reuses one connection for multiple chats. On a clean disconnect KGE pauses a generated session with open checkpoints and completes one with no open work. Completing its last checkpoint closes the original session, even from a later connection. Acknowledged notes survive a disconnect even if the client never calls a final save.
 
 A standalone `kge save` creates a completed session. Use `kge save --session-id ID` to associate multiple saves with a known session.
 
@@ -111,7 +123,7 @@ Open a terminal in the Git project the agent will work on. Run `kge doctor` to c
 
 | Client | Generate configuration | Where to put it |
 | --- | --- | --- |
-| Antigravity | `kge setup antigravity` | Merge the `kge` entry into the client’s existing `mcpServers` settings |
+| Antigravity | `kge setup antigravity --install` | Automatically merge the KGE server into user MCP settings |
 | Codex | `kge setup codex` | Project `.codex/config.toml` |
 | Claude Code | `kge setup claude` | Project `.mcp.json` |
 | Claude Code hooks | `kge setup claude-hooks` | Project `.claude/settings.json` |
@@ -123,6 +135,14 @@ Open a terminal in the Git project the agent will work on. Run `kge doctor` to c
 | Agent rules block | `kge setup rules` | `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/kge.mdc` |
 | Other local stdio MCP clients | `kge setup mcp` | Client's MCP settings. Use the command and argument list it prints. |
 | Terminal-only agents | `kge setup cli` | No client configuration. Run `kge` commands in the project. |
+
+### Antigravity setup
+
+Run `kge setup antigravity --install` from the main checkout, then restart Antigravity. This installs or replaces the `mcpServers.kge` entry in `~/.gemini/antigravity/mcp_config.json`. KGE preserves other entries, backs up existing settings before a change and rejects malformed JSON. Use `--config PATH` for a custom settings file. Omit `--install` to print a fixed-root snippet.
+
+The installed server follows the launch directory within the configured Git project. If the editor starts it outside Git, it defaults to the configured checkout. Before a session write, `kge_init` can select a registered worktree of that project by absolute path. Verify the returned root and reconnect when switching worktrees. Registration enables MCP tool calls. Automatic handoffs depend on the agent saving facts or checkpoints. KGE has no access to unsaved editor chats.
+
+Run `kge doctor` to inspect `encoding_issues`. Suspected UTF-8 corruption is reported by file, keyword and field. Review and re-save affected facts to correct them. The diagnostic preserves existing notes.
 
 Use `--root PATH` with setup to target another Git worktree. Manual MCP configuration can also launch `kge-mcp --root PATH` if the client's environment can find `kge-mcp`. For automatic recall and contract checks in Codex, merge the output of `kge setup codex-hooks` into the project's `.codex/hooks.json`. Use `--shell posix` or `--shell powershell` if your hook runner uses a different shell from the platform default. Review and trust the project settings, then check `/hooks` and `/mcp` in Codex.
 
@@ -316,12 +336,13 @@ Command aliases: `session-search` (`search`), `session-resume` (`resume`), `sess
 
 Search ranking prioritizes (1) exact keyword slug match, (2) exact file path match, (3) FTS5 `bm25()` (safe escaping prevents punctuation syntax errors), (4) pure-stdlib stem/synonym/trigram fallback, and (5) recency tiebreaker. Date filters support `today`, `yesterday`, `last 7d`, `24h`, `YYYY-MM-DD`, ISO 8601 datetimes, and epoch timestamps.
 
-### Cross-Agent Continuity & 8 New MCP Tools
+### Session tools for coding agents
 
-KGE v2.3.0 adds **8 MCP tools** (stdio, `additionalProperties: false`, stdlib-only lazy imports):
+The following MCP tools support session handoffs and local history.
 
 | MCP Tool | Purpose | Required Args |
 | --- | --- | --- |
+| `kge_project_sessions` | Search project handoffs by `query`, page with `limit` and `offset`, or expand a `ref` | *(none)* |
 | `kge_sessions` | List/filter sessions by status, agent, branch, label, keyword, date, or `incomplete_only` | *(none)* |
 | `kge_session_search` | Ranked FTS5 + exact + fallback search across sessions and events | *(none)* |
 | `kge_session_get` | Fetch a session record with recent events, checkpoints, and verifications | `session_id` |

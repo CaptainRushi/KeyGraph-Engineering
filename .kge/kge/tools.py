@@ -1,7 +1,7 @@
 """Shared YAML tool entry points for the CLI, hooks and MCP."""
 
 from contextlib import closing
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import errno
 import json
 import os
@@ -12,7 +12,7 @@ import stat
 import sys
 import time
 
-from . import db, distiller, graph, labels, project, recall, yaml_store
+from . import db, distiller, graph, labels, project, project_sessions, recall, yaml_store
 
 YAML_TOOLS = (
     "kge_recall", "kge_get", "kge_save", "kge_label", "kge_labels",
@@ -160,9 +160,14 @@ def _remember_session(hot, cold, sid, keys, timestamp, delta):
 class Tools:
     def __init__(self, root):
         self.root = Path(root).resolve()
+        self.ranking = recall.RankingCache()
         self.store = yaml_store.Store(self.root / ".kge", root=self.root)
         primary = project.primary_worktree(self.root)
         self.shared = yaml_store.Store(primary / ".kge", root=primary) if primary else None
+
+    @cached_property
+    def project_sessions(self):
+        return project_sessions.Index(self.root)
 
     def _read_source(self, source):
         if isinstance(source, Path):
@@ -207,7 +212,7 @@ class Tools:
     def _layers(self):
         """Overlay primary YAML notes for reads only. Local names always win."""
         hot, cold = self.store.load_pair()
-        if self.shared is None:
+        if self.shared is None or not project_sessions.enabled():
             return hot, cold
         try:
             shared_hot, shared_cold = self.shared.load_pair()
@@ -327,53 +332,59 @@ class Tools:
         database = self.root / ".kge" / "memory.sqlite"
         want_pins = include_pins and isinstance(prompt, str)
         want_sem = isinstance(prompt, str) and use_semantic is not False
+        cx = None
         if (want_pins or want_sem) and database.is_file() and not database.is_symlink():
             try:
-                with closing(self._connect_readonly(database)) as cx:
-                    if want_pins:
-                        try:
-                            pins = self._recall_pins(prompt, cx=cx)
-                        except sqlite3.Error:
-                            # Older or unavailable SQLite stores do not prevent explicit YAML recall.
-                            pass
-                    if want_sem:
-                        try:
-                            from . import labels as label_mod
-
-                            allowed = None
-                            bounded = prompt if len(prompt) <= 8192 else prompt[:4096] + "\n" + prompt[-4096:]
-                            _, inline_req = label_mod.extract_filters(bounded)
-                            explicit_req = tuple(label_mod.clean_labels(labels, strict=False)) if labels else ()
-                            req = tuple(dict.fromkeys((*inline_req, *explicit_req)))
-                            if req:
-                                allowed = {
-                                    key for key, node in memory["keywords"].items()
-                                    if label_mod.matches(node.get("labels", ()), req, match_all=match_all)
-                                }
-                            semantic_hits = self._semantic_hits(
-                                bounded,
-                                allowed_keys=allowed,
-                                allow_load=bool(allow_semantic_load or use_semantic),
-                                min_cosine=min_cosine,
-                                cx=cx,
-                            )
-                        except (OSError, ValueError, sqlite3.Error, RuntimeError):
-                            semantic_hits = None
+                cx = self._connect_readonly(database)
             except sqlite3.Error:
                 pass
-        for key in pins:
-            if memory["keywords"].get(key, {}).get("source") == "primary":
-                del memory["keywords"][key]
-        return recall.recall(
-            memory,
-            prompt,
-            self.root,
-            max_tokens,
-            pins=pins,
-            semantic_hits=semantic_hits,
-            label_filter=labels,
-            match_all=match_all,
-        )
+        try:
+            if cx is not None and want_pins:
+                try:
+                    pins = self._recall_pins(prompt, cx=cx)
+                except sqlite3.Error:
+                    # Older or unavailable SQLite stores do not prevent explicit YAML recall.
+                    pass
+            if cx is not None and want_sem:
+                try:
+                    from . import labels as label_mod
+
+                    allowed = None
+                    bounded = prompt if len(prompt) <= 8192 else prompt[:4096] + "\n" + prompt[-4096:]
+                    _, inline_req = label_mod.extract_filters(bounded)
+                    explicit_req = tuple(label_mod.clean_labels(labels, strict=False)) if labels else ()
+                    req = tuple(dict.fromkeys((*inline_req, *explicit_req)))
+                    if req:
+                        allowed = {
+                            key for key, node in memory["keywords"].items()
+                            if label_mod.matches(node.get("labels", ()), req, match_all=match_all)
+                        }
+                    semantic_hits = self._semantic_hits(
+                        bounded,
+                        allowed_keys=allowed,
+                        allow_load=bool(allow_semantic_load or use_semantic),
+                        min_cosine=min_cosine,
+                        cx=cx,
+                    )
+                except (OSError, ValueError, sqlite3.Error, RuntimeError):
+                    semantic_hits = None
+            for key in pins:
+                if memory["keywords"].get(key, {}).get("source") == "primary":
+                    del memory["keywords"][key]
+            return recall.recall(
+                memory,
+                prompt,
+                self.root,
+                max_tokens,
+                pins=pins,
+                semantic_hits=semantic_hits,
+                label_filter=labels,
+                match_all=match_all,
+                project_history=self.project_sessions, ranking=self.ranking, connection=cx,
+            )
+        finally:
+            if cx is not None:
+                cx.close()
 
     def _recall_pins(self, prompt, *, cx=None):
         from . import compiler
@@ -540,6 +551,7 @@ class Tools:
         replace_labels=False,
         score=0.85,
         session_id=None,
+        agent="cli",
     ):
         if session_id is not None:
             _session_id(session_id)
@@ -643,7 +655,7 @@ class Tools:
             if session_id:
                 _remember_session(hot, cold, session_id, [key], db.utc_iso(), delta)
         self._record_revisions(revisions, default_reason="kge_save", session_id=session_id,
-                               session_delta=delta, session_keys=[key])
+                               session_delta=delta, session_keys=[key], agent=agent)
         if session_id:
             self._maybe_backup()
         self._sync_embedding(key, node, saved_aliases)
@@ -799,7 +811,7 @@ class Tools:
         return "\n".join(lines)
 
     def _record_revisions(self, revisions, *, session_id=None, default_reason="", storage_warning=None,
-                          session_delta="", session_keys=()):
+                          session_delta="", session_keys=(), agent="cli"):
         """Record YAML mutations/evictions in SQLite memory_revisions outside memory.lock."""
         if not revisions and not storage_warning:
             return []
@@ -836,7 +848,7 @@ class Tools:
                         summary, _ = capture.scrub_text(session_delta)
                         event = capture.record_event(
                             cx, self.root, session_id, "memory_save", summary=summary,
-                            keywords=session_keys, payload={"source": default_reason},
+                            keywords=session_keys, agent=agent, payload={"source": default_reason},
                             timestamp=now, durable=False, auto_backup=False,
                         )
                         event_id = event["event_id"]
@@ -895,12 +907,14 @@ class Tools:
                             new=curr,
                             reason=reason,
                             session_id=session_id,
-                            event_id=event_id,
+                            event_id=event_id, agent=agent,
                             timestamp=now,
                         )
                         recorded.append(rev_id)
         except (sqlite3.Error, OSError) as error:
             sys.stderr.write(f"KGE warning: failed to record SQLite memory revisions: {error}\n")
+        if session_id or default_reason == "kge_label":
+            project_sessions.publish(self.root)
         return recorded
 
     def _maybe_backup(self):
@@ -917,14 +931,14 @@ class Tools:
             sys.stderr.write(f"KGE warning: daily backup failed: {error}\n")
 
     def kge_compress_session(self, session_id, source_path_or_text, *, final_message="", last_turn=False,
-                             lock_timeout=None, keyword=None, labels=None):
+                             lock_timeout=None, keyword=None, labels=None, agent="cli"):
         raw, source = self._read_source(source_path_or_text)
         facts = distiller.distill(
             self.root, raw, source=source, final_message=final_message, last_turn=last_turn,
             keyword=keyword, explicit_labels=labels,
         )
         explicit_label = db.slug_id(keyword) if keyword else _extract_keyword_label(raw, final_message)
-        return self._save_facts(session_id, facts, lock_timeout, explicit_label=explicit_label)
+        return self._save_facts(session_id, facts, lock_timeout, explicit_label=explicit_label, agent=agent)
 
     def compress_stream(self, session_id, stream, *, keyword=None, labels=None):
         first = stream.readline(GIT_LINE_BYTES + 1)
@@ -943,7 +957,7 @@ class Tools:
             session_id, raw.decode("utf-8-sig", errors="replace"), keyword=keyword, labels=labels
         )
 
-    def _save_facts(self, session_id, facts, lock_timeout, *, explicit_label=""):
+    def _save_facts(self, session_id, facts, lock_timeout, *, explicit_label="", agent="cli"):
         _session_id(session_id)
         keywords, aliases, timestamp, delta = facts
         if not keywords:
@@ -1003,7 +1017,7 @@ class Tools:
                 "preserved_in_sqlite": True,
             }
         self._record_revisions(revisions, session_id=session_id, default_reason="kge_compress_session",
-                               session_delta=delta, session_keys=list(keywords))
+                               session_delta=delta, session_keys=list(keywords), agent=agent)
         for key, node in keywords.items():
             self._sync_embedding(key, node, [phrase for phrase, owner in aliases.items() if owner == key])
         self._maybe_backup()
@@ -1096,7 +1110,7 @@ class Tools:
                 message = ""
             if transcript or message:
                 saved = self.kge_compress_session(event.get("session_id"), (transcript or message) + "\n",
-                                                  final_message=message, last_turn=True, lock_timeout=lock_timeout)
+                                                  final_message=message, last_turn=True, lock_timeout=lock_timeout, agent="hook")
                 if saved["keywords"]:
                     return {}
             if progress:
@@ -1105,7 +1119,7 @@ class Tools:
                 sid = _session_id(event.get("session_id"))
                 key = "progress-" + sha256(sid.encode()).hexdigest()[:16]
                 self.kge_compress_session(sid, f"Result: {progress}\n", keyword=key, labels=["worktree-only"],
-                                          last_turn=True, lock_timeout=lock_timeout)
+                                          last_turn=True, lock_timeout=lock_timeout, agent="hook")
         return {}
 
     def _hook_transcript(self, path):

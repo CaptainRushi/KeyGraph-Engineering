@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+import subprocess
 import time
 import uuid
 
@@ -39,7 +40,7 @@ RESOURCES = [
 TOOLS = {
     "kge_init": ('Use KGE for this project. Prepare local YAML, SQLite, backups and Git exclusions, '
                  'sync recent Git history and import an existing Graphify export if needed. Safe to repeat.',
-                 {}, ()),
+                 {"worktree": TEXT}, ()),
     "kge_expand": ("Read a node, inherited directives, live staleness and incident links.",
                    {"slug": TEXT, "max_tokens": BUDGET}, ("slug",)),
     "kge_expand_many": ("Read multiple nodes within one shared context budget.",
@@ -100,6 +101,9 @@ TOOLS = {
     "kge_check_status": ("Find the verification receipt for an exact check without running it.",
                          {"argv": {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 128},
                           "task": TEXT, "cwd": TEXT}, ("argv",)),
+    "kge_project_sessions": ("Find shared session handoffs across worktrees. Pass a ref from recall to expand.",
+                             {"query": TEXT, "ref": TEXT, "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                              "offset": {"type": "integer", "minimum": 0}}, ()),
     "kge_sessions": ("List and filter persistent coding sessions.",
                      {"status": {"enum": list(db.SESSION_STATUSES)}, "agent": TEXT, "branch": TEXT,
                       "label": TEXT, "keyword": TEXT, "since": TEXT, "until": TEXT,
@@ -169,7 +173,12 @@ def call_tool(cx, root, name, args):
     _, properties, required = TOOLS[name]
     if not isinstance(args, dict) or not set(required) <= args.keys() <= properties.keys():
         raise ValueError("Tool arguments do not match the input schema")
+    if name == "kge_project_sessions":
+        from . import project_sessions
+        return project_sessions.Index(Path(root).resolve()).query(**args)
     if name == "kge_init":
+        if "worktree" in args and Path(args["worktree"]).resolve() != Path(root).resolve():
+            raise ValueError("Select the configured worktree or start KGE with --auto-worktree")
         return {**onboarding.initialize(root, index=True), "session_id": MCP_SESSION_ID}
     if cx is None and name in ("kge_recall", "kge_save", "kge_compress_session", "kge_work_save",
                                 "kge_pin", "kge_session_close", "kge_learn_alias"):
@@ -188,7 +197,7 @@ def call_tool(cx, root, name, args):
             value = client.kge_recall(**args, allow_semantic_load=True)
             return {"memory": value}
         if name in ("kge_save", "kge_compress_session"):
-            args = {"session_id": MCP_SESSION_ID, **args}
+            args = {"session_id": MCP_SESSION_ID, **args, "agent": "mcp"}
             if args["session_id"] is None:
                 raise ValueError("Expected a session ID")
         if name == "kge_save":
@@ -202,13 +211,16 @@ def call_tool(cx, root, name, args):
         with closing(db.connect(root)) as connection:
             result = call_tool(connection, root, name, args)
             db.maintain(connection, root)
+            if name == "kge_pin" and result.get("stored"):
+                from . import project_sessions
+                project_sessions.publish(root)
             return result
     scope = db.branch(root)
     if name in ("kge_work_save", "kge_work_resume"):
         from . import work
 
         if name == "kge_work_save":
-            return work.save(cx, Path(root).resolve(), default_session_id=MCP_SESSION_ID, **args)
+            return work.save(cx, Path(root).resolve(), default_session_id=MCP_SESSION_ID, agent="mcp", **args)
         return work.resume(cx, Path(root).resolve(), **args)
     if name == "kge_check_status":
         from . import verification
@@ -258,7 +270,8 @@ def call_tool(cx, root, name, args):
         if task is None and session_id is None:
             candidates = work.list_open_sessions(cx, root_path)
             if not candidates:
-                return {"status": "none", "candidates": []}
+                from . import project_sessions
+                return project_sessions.resume(root_path, max_tokens)
             if len(candidates) > 1:
                 return {
                     "status": "multiple",
@@ -408,7 +421,7 @@ def call_tool(cx, root, name, args):
             payload={"anchors": anchors, "turn_count": turn, "scope": session_scope},
             related_files=related_files,
             keywords=anchors,
-            agent="",
+            agent="mcp",
             branch=scope,
             scope=session_scope,
             durable=True,
@@ -529,16 +542,32 @@ def _default_root(cwd=None):
 
 
 def main():
+    if sys.platform == "win32":
+        sys.stdin.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8")
     root = None
+    auto = False
     if len(sys.argv) > 1:
         import argparse
 
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--root", type=Path, default=None)
-        root = parser.parse_args().root
+        parser.add_argument("--auto-worktree", action="store_true")
+        options = parser.parse_args()
+        root, auto = options.root, options.auto_worktree
     try:
         root = root.resolve() if root is not None else _default_root()
-    except (OSError, ValueError) as error:
+        if auto:
+            from . import project, project_sessions
+            try:
+                cwd = project.git_root()
+            except ValueError:
+                cwd = root
+            if cwd != root:
+                if not project_sessions.same_project(root, cwd):
+                    raise ValueError("The active checkout belongs to another project")
+                root = cwd
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"KGE: {error}")
     wrote_session = False
     for line in sys.stdin:
@@ -548,15 +577,26 @@ def main():
             response = rpc_error(None, -32700, "Parse error")
         else:
             try:
-                response = dispatch(None, root, request)
+                target = root
+                params = request.get("params") if isinstance(request, dict) else None
+                if (auto and isinstance(params, dict) and request.get("method") == "tools/call"
+                        and params.get("name") == "kge_init" and isinstance(params.get("arguments"), dict)):
+                    selected = params["arguments"].get("worktree")
+                    if isinstance(selected, str) and Path(selected).is_absolute() and not wrote_session:
+                        candidate = Path(selected).resolve()
+                        if candidate != root and project_sessions.same_project(root, candidate):
+                            target = candidate
+                response = dispatch(None, target, request)
+                if response and response.get("result", {}).get("structuredContent"):
+                    root = target
                 if response and isinstance(request, dict) and request.get("method") == "tools/call":
                     payload = response.get("result", {}).get("structuredContent")
                     if payload and request["params"]["name"] in (
                         "kge_save", "kge_work_save", "kge_pin", "kge_compress_session"
                     ):
                         wrote_session = True
-            except (OSError, sqlite3.Error):
-                response = rpc_error(request.get("id"), -32603, "KGE storage error")
+            except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+                response = rpc_error(request.get("id"), -32603, "KGE storage or worktree selection error")
         if response is not None:
             print(json.dumps(response, ensure_ascii=False), flush=True)
 
