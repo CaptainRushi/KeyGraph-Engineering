@@ -45,9 +45,9 @@ Install the package once and connect it to each Git project where you want memor
 Download the wheel from [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases). From the directory containing the wheel, install it in its own environment with [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/).
 
 ```sh
-pipx install ./keyword_engineering-2.3.2-py3-none-any.whl
+pipx install ./keyword_engineering-2.3.3-py3-none-any.whl
 # Or use uv
-uv tool install ./keyword_engineering-2.3.2-py3-none-any.whl
+uv tool install ./keyword_engineering-2.3.3-py3-none-any.whl
 ```
 
 From a source checkout, use `pipx install .`, `uv tool install .`, or `python -m pip install .` in an activated virtual environment. Use the corresponding tool's uninstall command with the package name `keyword-engineering` to remove the installed commands. Project memory stays in each repository's `.kge/` directory.
@@ -59,7 +59,7 @@ If a Linux non-login shell cannot find KGE after a `uv tool install`, run `expor
 Pull the public KGE image from GitHub Container Registry. Anyone can pull it without signing in.
 
 ```sh
-docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.2
+docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.3
 ```
 
 From the root of a Git project, run `kge doctor` using the container. The bind mount keeps KGE memory in your project directory.
@@ -67,7 +67,7 @@ From the root of a Git project, run `kge doctor` using the container. The bind m
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,source=$PWD,target=/work" \
-  ghcr.io/captainrushi/keygraph-engineering:2.3.2 doctor
+  ghcr.io/captainrushi/keygraph-engineering:2.3.3 doctor
 ```
 
 ### Ask your agent to use KGE
@@ -89,7 +89,21 @@ KGE creates the following local files and registers them in Git’s local exclus
 
 Client setup, first recall, note or checkpoint saves, co-change sync and direct Graphify imports also prepare missing memory files in a Git checkout. The initial YAML contains empty sections until a real save. Listing MCP tools or printing `kge setup rules` leaves the checkout untouched.
 
-The MCP instructions ask agents to recall task context and save short, sanitized facts with `kge_compress_session` before finishing substantive work. Clients such as Antigravity rely on the agent following these instructions. For clients that ignore server instructions, add the output of `kge setup rules` to the workspace rules. A session that closes before the agent saves may have no summary. For lifecycle capture in supported clients, configure the hooks below.
+### Shared project notes in linked worktrees
+
+KGE detects registered Git worktrees, including those created by Antigravity. Point the client at the worktree where the agent is editing. Check `root` and `shared_memory_root` in the initialization result. A linked worktree can read active and archived keywords, labels and aliases from the primary checkout. Local names take precedence. KGE checks the file anchors against the files the agent is editing. Inherited notes appear with `source: primary` in lookup and recall.
+
+Saves in a linked worktree stay local. To make a decision available across worktrees, save it in the primary checkout. A worktree's own YAML can be empty even when recall finds shared notes. Graphs, SQLite pins, semantic indexes, session records, checkpoints, backups and verification receipts stay separate. Independent clones do not share memory.
+
+Label notes `private` or `worktree-only` in the primary checkout to exclude them from shared lookup. Set `KGE_SHARED_MEMORY=0` in the client environment and restart it to disable inherited notes. These controls apply to KGE lookup. They do not restrict filesystem access.
+
+### Automatic session memory
+
+KGE creates a session ID for each stdio MCP connection. `kge_save` and `kge_compress_session` use it by default and persist the note, session summary and revision during the call. New checkpoints use the connection ID when no owner is supplied. Pin events are also recorded. Use an explicit `session_id` for saves, compression and checkpoints if the client reuses one connection for multiple chats. On a clean disconnect KGE completes the generated session unless it still has open work. Acknowledged notes survive a disconnect even if the client never calls a final save.
+
+A standalone `kge save` creates a completed session. Use `kge save --session-id ID` to associate multiple saves with a known session.
+
+For supported lifecycle hooks, KGE recognizes first-person reports of completed work. When Codex provides no extractable final facts, its Stop hook can still save observed file edits and check results as a worktree-only note. KGE cannot see client activity outside tool calls and configured hooks. For Antigravity, keep the MCP server connected and use `kge setup rules` if your client ignores server instructions to save the final handoff.
 
 ### Connect your coding agent
 
@@ -345,10 +359,10 @@ expand: kge_session_expand kge-0123456789ab
 ### Backup, Restore, Portable Archives & Doctor
 
 - **Automatic daily snapshots:** On committed durable writes, `backup.maybe_daily_backup` creates at most one `reason="daily"` snapshot per UTC day in `.kge/backups/snap-<YYYYMMDDTHHMMSSZ>-<short_id>/`. Backups use `sqlite3.Connection.backup()` (safe under live `WAL` writes, stored with `DELETE` journal mode so snapshots carry no sidecars), copy `memory.yaml` / `archive.yaml` under `.kge/memory.lock`, and write `manifest.json` with SHA-256 digests, sizes, schema version, and row counts.
-- **Retention policy:** Grandfather-Father-Son pruning keeps **7 daily / 4 weekly / 3 monthly** snapshots, while protecting the latest 3 `pre-restore` snapshots and any `pre-restore` snapshot `<= 30` days old. Same-day `manual` snapshots are preserved during auto-prune.
+- **Retention policy:** Grandfather-Father-Son pruning keeps **7 daily / 4 weekly / 3 monthly** snapshots, while protecting the latest 3 `pre-restore` snapshots and any `pre-restore` snapshot `<= 30` days old. Automatic pruning protects every manual snapshot made on the current UTC day, including when the daily backup runs. On later days normal retention applies.
 - **Portable archives:** `kge backup --output path/to/file.kge` exports a flat, `0o600` `.kge` tar.gz archive validated by `kge backup validate`.
 - **Safe restore:** `kge restore <id_or_path> --dry-run` validates checksums, rejects symlinks/path traversal/extra files, checks `PRAGMA integrity_check`, and previews the plan without mutating disk. Running with `--confirm` creates a `pre-restore` snapshot, stages files in `.kge/.restore-staging-<id>/`, clears stale `-wal`/`-shm`/`-journal` files under `memory.lock`, swaps atomically via `os.replace`, re-runs `PRAGMA integrity_check`, and rolls back automatically on any failure.
-- **Doctor:** `kge doctor` combines `memory_health` with latest backup validation, POSIX `0o700`/`0o600` permission checks, `.gitignore` coverage for `.kge/backups/` and `.kge/.restore-staging-*/`, leftover staging/lock/WAL checks, pending legacy import counts, and actionable recommendations.
+- **Doctor:** `kge doctor` combines `memory_health` with latest backup validation, POSIX `0o700`/`0o600` permission checks, `.gitignore` coverage for `.kge/backups/` and `.kge/.restore-staging-*/`, staging and WAL checks, pending legacy import counts, and actionable recommendations. The persistent `memory.lock` file can be old even when idle. Check `artifacts.lock.held` for current lock activity. A null value means the lock was absent or could not be checked. Leave the file in place.
 
 ## Privacy & Data Protection
 
