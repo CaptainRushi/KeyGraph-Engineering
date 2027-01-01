@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -9,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
@@ -310,6 +313,35 @@ class UpgradeTests(unittest.TestCase):
         link, = graph.expand(self.cx, self.root, slug).links
         self.assertEqual((link["rel"], link["weight"], link["confidence_score"]), ("calls", 0.60, 1.0))
         self.assertEqual(len(graph.activate(self.cx, self.root, [slug])), 1)
+
+    def test_import_graphify_allows_descriptor_ctime_to_differ_from_path_ctime(self):
+        source = self.write("graph.json", json.dumps({"nodes": [{"id": "a"}]}))
+        real_fstat = os.fstat
+
+        def windows_fstat(fd):
+            info = real_fstat(fd)
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns, st_ctime_ns=source.stat().st_ctime_ns + 1,
+            )
+
+        with patch.object(import_hints.os, "fstat", side_effect=windows_fstat):
+            self.assertEqual(import_hints.import_graphify(self.cx, source, self.root), {"nodes": 1, "edges": 0})
+
+    def test_import_graphify_rejects_replaced_export_before_writing(self):
+        source = self.write("graph.json", json.dumps({"nodes": [{"id": "a"}]}))
+        replacement = self.write("replacement.json", json.dumps({"nodes": [{"id": "b"}]}))
+        target = source.stat()
+        os.utime(replacement, ns=(target.st_atime_ns, target.st_mtime_ns))
+
+        def replace_export(*args):
+            replacement.replace(source)
+            return {}
+
+        with patch.object(import_hints, "anchor_hashes", side_effect=replace_export):
+            with self.assertRaisesRegex(ValueError, "changed during import"):
+                import_hints.import_graphify(self.cx, source, self.root)
+        self.assertEqual(self.cx.execute("SELECT count(*) FROM graphify_nodes").fetchone()[0], 0)
 
     def test_import_graphify_refreshes_source_without_truncation(self):
         tax = {"id": "tax", "label": "calculate_tax()", "source_file": "src/tax.py", "source_location": "L1"}

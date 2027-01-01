@@ -139,12 +139,19 @@ def file_version(info):
 def import_graphify(cx, source, root, *, source_id=None):
     root, source = Path(root).resolve(), Path(source).resolve()
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    path_version = file_version(source.stat())
     with os.fdopen(os.open(source, flags), "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("Expected a regular Graphify JSON export file")
-        signature = file_version(info)
+        descriptor_version = file_version(info)
+        # Windows can report different ctime values through stat and fstat.
+        # Compare ctime only between samples taken through the same API.
+        if descriptor_version[:-1] != path_version[:-1]:
+            raise ValueError("Graphify export or repository branch changed during import")
         data = stream.read(MAX_BYTES + 1)
+        if file_version(os.fstat(stream.fileno())) != descriptor_version:
+            raise ValueError("Graphify export or repository branch changed during import")
     if len(data) > MAX_BYTES:
         raise ValueError("Graphify JSON exceeds 8 MiB")
     payload = json.loads(data)
@@ -166,7 +173,7 @@ def import_graphify(cx, source, root, *, source_id=None):
     links, skipped_edges = edges_from(edges, symbols, root)
     hashes = anchor_hashes(root, symbols.values())
     with db.write(cx):
-        if file_version(source.stat()) != signature or (db.branch(root) or "*") != scope:
+        if file_version(source.stat()) != path_version or (db.branch(root) or "*") != scope:
             raise ValueError("Graphify export or repository branch changed during import")
         # Old imports had no source provenance. Replace only their generated hints on refresh.
         legacy = cx.execute("""
