@@ -1,0 +1,147 @@
+"""Reproduce task startup from a different checkout and a noninteractive shell."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+PACKAGE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PACKAGE))
+from kge import mcp_server, preflight
+
+
+class PreflightTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "main project"
+        self.linked = self.root.parent / "dashboard checkout"
+        self.root.mkdir()
+        self.env = {**os.environ, "PYTHONPATH": str(PACKAGE)}
+        self.git("init", "-qb", "main")
+        for name, text in {
+            "app/app/page.tsx": "export default function Dashboard() {}",
+            "app/app/layout.tsx": 'import "../astryx.css"',
+            "app/astryx.css": ".app {}",
+            "DESIGN.md": "# Design\nUse warm ivory for dashboard panels.",
+            "docs/09-MEMORY.md": "Keep Astryx CSS scoped to the authenticated layout.",
+            "AGENTS.md": "Record new dependencies in the decisions log.",
+            "package.json": '{"dependencies":{"react":"1"}}',
+        }.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.git("add", ".")
+        self.git("commit", "-qm", "Base")
+        self.git("worktree", "add", "-qb", "dashboard", str(self.linked))
+
+    def git(self, *args, cwd=None):
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                        *args], text=True, cwd=cwd or self.root).strip()
+
+    def cli(self, *args, cwd=None, payload=""):
+        r = subprocess.run([sys.executable, "-m", "kge.cli", *args], cwd=cwd or self.linked,
+                           text=True, input=payload, capture_output=True, timeout=15, check=True, env=self.env)
+        return json.loads(r.stdout)
+
+    def rpc(self, calls):
+        data = "".join(json.dumps({"id": i, "jsonrpc": "2.0", "method": "tools/call",
+                                   "params": {"name": name, "arguments": args}}) + "\n"
+                       for i, (name, args) in enumerate(calls))
+        r = subprocess.run([sys.executable, "-m", "kge.mcp_server", "--auto-worktree", "--root", str(self.root)],
+                           cwd=self.root, text=True, input=data, capture_output=True, timeout=15,
+                           check=True, env=self.env)
+        return [json.loads(line)["result"] for line in r.stdout.splitlines()]
+
+    def test_dashboard_preflight(self):
+        (self.root / "app/app/page.tsx").write_text("updated dashboard")
+        self.git("commit", "-qam", "Update page")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        (self.linked / "app/astryx.css").write_text(".new {}")
+        self.git("commit", "-qam", "Local CSS", cwd=self.linked)
+        (self.linked / "app/astryx.css").write_text(".local {}")
+        graph = self.linked / "graphify-out/graph.json"
+        graph.parent.mkdir()
+        graph.write_text(json.dumps({
+            "nodes": [{"id": "a", "label": "getUser", "path": "lib/auth.ts"},
+                      {"id": "b", "label": "Page", "path": "app/app/page.tsx"}],
+            "links": [{"source": "b", "target": "a", "relation": "calls"}]}))
+        result = self.cli("preflight", "Build the user dashboard", "--file", "app/app/page.tsx",
+                          "--file", "app/astryx.css", "--dependency", "react", "--dependency", "@heroicons/react",
+                          "--symbol", "getUser")
+        self.assertEqual(result["root"], str(self.linked))
+        checkout = result["checkout"]
+        self.assertEqual((checkout["comparison"], checkout["ahead"], checkout["behind"]), ("diverged", 1, 1))
+        self.assertEqual(checkout["local_changes"], ["app/astryx.css"])
+        self.assertEqual(checkout["incoming_files"], ["app/app/page.tsx"])
+        self.assertEqual(result["readiness"], {"node_modules": False, "env_local_present": False,
+                                               "undeclared": ["@heroicons/react"]})
+        self.assertEqual(result["impact"]["files"], ["app/app/page.tsx"])
+        guidance = result["guidance"]
+        self.assertEqual(guidance["css_imports"], [{"where": "app/app/layout.tsx:1", "imports": "../astryx.css"}])
+        self.assertEqual({item["where"] for item in guidance["hints"]},
+                         {"AGENTS.md:1", "DESIGN.md:2", "docs/09-MEMORY.md:1"})
+        self.assertFalse((self.root / ".kge").exists())
+        self.assertTrue((self.linked / ".kge/memory.yaml").exists())
+        self.assertNotIn("warm ivory", (self.linked / ".kge/memory.yaml").read_text())
+
+    def test_mcp_binding_then_write_lock_and_shared_suggestions(self):
+        self.cli("work-save", "invoice", payload=json.dumps({"goal": "Dashboard integration",
+                 "next_step": "Verify mobile layout", "session_id": "main-ui"}), cwd=self.root)
+        target = {"worktree": str(self.linked), "prompt": "Dashboard"}
+        outside = {"worktree": str(self.root.parent), "prompt": "Dashboard"}
+        invalid, brief, health, suggested, named, saved, locked = self.rpc([
+            ("kge_preflight", outside), ("kge_preflight", target), ("kge_memory_health", {}),
+            ("kge_work_resume", {}), ("kge_work_resume", {"task": "invoice"}),
+            ("kge_save", {"keyword": "units", "ok": "Use cents"}),
+            ("kge_recall", dict(target, worktree=str(self.root)))])
+        self.assertTrue(invalid["isError"])
+        self.assertFalse((self.root.parent / ".kge").exists())
+        for result in (brief, health):
+            self.assertEqual(result["structuredContent"]["root"], str(self.linked))
+        self.assertEqual(brief["structuredContent"]["work"]["status"], "project_history")
+        self.assertEqual(suggested["structuredContent"]["suggestions"][0]["next"], "Verify mobile layout")
+        self.assertEqual(named["structuredContent"]["status"], "missing")
+        self.assertFalse(saved.get("isError"))
+        self.assertTrue(locked["isError"])
+        self.assertIn("units", (self.linked / ".kge/memory.yaml").read_text())
+        with patch.dict(os.environ, {"KGE_SHARED_MEMORY": "0"}):
+            self.assertEqual(mcp_server.call_tool(None, self.linked, "kge_work_resume", {}), {"status": "missing"})
+
+    def test_work_resume_with_open_stdin_and_explicit_json(self):
+        self.cli("work-save", "invoice", payload=json.dumps({"goal": "Use cents", "next_step": "Check invoice"}))
+        with subprocess.Popen([sys.executable, "-m", "kge.cli", "work-resume"], cwd=self.linked,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=self.env) as proc:
+            try:
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertEqual(json.load(proc.stdout)["task"], "invoice")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        self.assertEqual(self.cli("work-resume", "-", payload='{"task":"other"}')["status"], "missing")
+
+    def test_private_text_and_invalid_targets(self):
+        for name in (".env.local", "../outside", ":(glob)*", "keys/key.pem"):
+            with self.assertRaises(ValueError):
+                preflight.run(self.root, "Dashboard", [name])
+        self.assertFalse((self.root / ".kge").exists())
+        (self.root / "DESIGN.md").write_text("Dashboard token=never_publish_this")
+        (self.root / "docs/09-MEMORY.md").write_text("<thinking>\nDashboard confidential\n</thinking>")
+        result = preflight.run(self.root, "Dashboard")
+        self.assertEqual(result["checkout"]["comparison"], "unavailable")
+        self.assertNotIn("never_publish_this", str(result))
+        self.assertNotIn("confidential", str(result))
+        self.assertFalse(result["guidance"]["hints"])
+
+    def test_linked_guidance_is_skipped(self):
+        design = self.linked / "DESIGN.md"
+        design.unlink()
+        try:
+            design.symlink_to(self.root / "DESIGN.md")
+        except OSError:
+            self.skipTest("Symlinks unavailable")
+        self.assertNotIn("warm ivory", str(preflight.run(self.linked, "Dashboard")))

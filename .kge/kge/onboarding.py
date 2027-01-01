@@ -121,7 +121,8 @@ def startup_instructions(root):
     return state + " " + AGENT_INSTRUCTIONS
 
 
-def initialize(root, *, index=False, only_missing=False, install_rules=False, agents=None):
+def initialize(root, *, index=False, only_missing=False, install_rules=False, agents=None,
+               client=None, targets=(), dependencies=()):
     """Initialize this worktree's stores, preserving hand-edited YAML and existing data."""
     from . import backup
 
@@ -179,9 +180,13 @@ def initialize(root, *, index=False, only_missing=False, install_rules=False, ag
             primary = project.primary_worktree(root)
             result["shared_memory_root"] = str(primary) if primary else None
             result.update(_index_project(cx, root))
-            from . import project_sessions
+            from . import preflight, project_sessions
+            result["checkout"] = preflight.drift(root, targets)
+            result["readiness"] = preflight.readiness(root, dependencies)
             result["instructions"] = AGENT_INSTRUCTIONS
             history = project_sessions.Index(root)
+            if client is not None:
+                client.project_sessions = history
             recent = history.query(limit=2, prefer_open=True)
             result["git_activity"] = {key: value for key, value in history.activity.items() if key != "worktrees"}
             result["git_activity"]["recent"] = [{k: item[k] for k in (

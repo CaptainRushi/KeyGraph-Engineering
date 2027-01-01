@@ -38,6 +38,10 @@ RESOURCES = [
     }
 ]
 TOOLS = {
+    "kge_preflight": ("Start a task in the absolute active Git worktree. Initialize KGE and return checkout drift, "
+                      "incoming target changes, setup, project guidance, recall, open work and optional symbol impact.",
+                      {"worktree": TEXT, "prompt": TEXT, "files": STR_LIST, "dependencies": STR_LIST,
+                       "symbol": TEXT}, ("worktree", "prompt")),
     "kge_init": ('Use KGE for this project. Prepare local YAML, SQLite, backups and Git exclusions, '
                  'sync recent Git history and import an existing Graphify export if needed. '
                  'Set install_rules only on request to write project agent instructions.',
@@ -62,7 +66,7 @@ TOOLS = {
                           {"session_id": TEXT, "anchors": {"type": "array", "items": TEXT, "maxItems": 8},
                            "delta": TEXT}, ("session_id", "anchors", "delta")),
     "kge_recall": ("Recall relevant decisions, failed approaches, labels, and pins within a YAML context budget.",
-                   {"prompt": TEXT, "max_tokens": {"type": "integer", "minimum": 1, "maximum": 4096},
+                   {"worktree": TEXT, "prompt": TEXT, "max_tokens": {"type": "integer", "minimum": 1, "maximum": 4096},
                     "labels": STR_LIST, "match_all": {"type": "boolean"}},
                    ("prompt",)),
     "kge_get": ("Read a keyword or pin with its full notes, labels, history, and live anchor status.",
@@ -97,7 +101,7 @@ TOOLS = {
                        "files": {"type": "array", "items": TEXT, "maxItems": 8},
                        "status": {"enum": ["open", "done"]},
                        "revision": {"type": "integer", "minimum": 1}}, ("task",)),
-    "kge_work_resume": ("Read a checkpoint and recheck captured file anchors and verification receipts.",
+    "kge_work_resume": ("Resume local work or suggest shared open tasks when no local checkpoint is open.",
                         {"task": TEXT}, ()),
     "kge_check_status": ("Find the verification receipt for an exact check without running it.",
                          {"argv": {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 128},
@@ -181,11 +185,19 @@ def call_tool(cx, root, name, args):
     if name == "kge_project_sessions":
         from . import project_sessions
         return project_sessions.Index(Path(root).resolve()).query(**args)
-    if name == "kge_init":
-        if "worktree" in args and Path(args["worktree"]).resolve() != Path(root).resolve():
-            raise ValueError("Select the configured worktree or start KGE with --auto-worktree")
-        result = onboarding.initialize(root, index=True, install_rules=args.get("install_rules", False))
-        return {**result, "session_id": MCP_SESSION_ID}
+    if name in ("kge_init", "kge_preflight", "kge_recall"):
+        if "worktree" in args:
+            selected = Path(args["worktree"])
+            if not selected.is_absolute() or selected.resolve() != Path(root).resolve():
+                raise ValueError("Worktree mismatch. Use the absolute registered root with --auto-worktree "
+                                 "and reconnect after a session write.")
+        if name == "kge_preflight":
+            from . import preflight
+            return preflight.run(root, **{k: v for k, v in args.items() if k != "worktree"})
+        if name == "kge_init":
+            result = onboarding.initialize(root, index=True, install_rules=args.get("install_rules", False))
+            return {**result, "session_id": MCP_SESSION_ID}
+        args = {k: v for k, v in args.items() if k != "worktree"}
     if cx is None and name in ("kge_recall", "kge_save", "kge_compress_session", "kge_work_save",
                                 "kge_pin", "kge_session_close", "kge_learn_alias"):
         onboarding.ensure_memory(root)
@@ -201,7 +213,7 @@ def call_tool(cx, root, name, args):
         client = tools.for_root(root)
         if name == "kge_recall":
             value = client.kge_recall(**args, allow_semantic_load=True)
-            return {"memory": value}
+            return {"memory": value, "root": str(Path(root).resolve())}
         if name in ("kge_save", "kge_compress_session"):
             args = {"session_id": MCP_SESSION_ID, **args, "agent": "mcp"}
             if args["session_id"] is None:
@@ -227,7 +239,7 @@ def call_tool(cx, root, name, args):
 
         if name == "kge_work_save":
             return work.save(cx, Path(root).resolve(), default_session_id=MCP_SESSION_ID, agent="mcp", **args)
-        return work.resume(cx, Path(root).resolve(), **args)
+        return work.resume_or_suggest(cx, Path(root).resolve(), **args)
     if name == "kge_check_status":
         from . import verification
 
@@ -263,7 +275,7 @@ def call_tool(cx, root, name, args):
     if name == "kge_memory_health":
         from . import search
 
-        return search.memory_health(cx, Path(root).resolve())
+        return {**search.memory_health(cx, Path(root).resolve()), "root": str(Path(root).resolve())}
     if name == "kge_session_resume":
         from . import sessions, work
 
@@ -608,7 +620,8 @@ def main():
                 target = root
                 params = request.get("params") if isinstance(request, dict) else None
                 if (auto and isinstance(params, dict) and request.get("method") == "tools/call"
-                        and params.get("name") == "kge_init" and isinstance(params.get("arguments"), dict)):
+                        and params.get("name") in ("kge_init", "kge_preflight", "kge_recall")
+                        and isinstance(params.get("arguments"), dict)):
                     selected = params["arguments"].get("worktree")
                     if isinstance(selected, str) and Path(selected).is_absolute() and not wrote_session:
                         candidate = Path(selected).resolve()
@@ -622,7 +635,7 @@ def main():
                     root = target
                 if response and isinstance(request, dict) and request.get("method") == "tools/call":
                     payload = response.get("result", {}).get("structuredContent")
-                    if payload and not watcher and params["name"] in ("kge_init", "kge_recall", "kge_collect"):
+                    if payload and not watcher and params["name"] in ("kge_init", "kge_preflight", "kge_recall", "kge_collect"):
                         watcher = _watch(root)
                     if payload and request["params"]["name"] in (
                         "kge_save", "kge_work_save", "kge_pin", "kge_compress_session"
