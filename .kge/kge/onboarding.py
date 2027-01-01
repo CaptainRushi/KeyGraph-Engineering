@@ -8,17 +8,27 @@ import os
 from pathlib import Path
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
 
-from . import __version__, project
+from . import __version__, db, project
 
 CLIENTS = (
     "cli", "codex", "codex-hooks", "claude", "claude-hooks", "cursor",
-    "gemini", "gemini-hooks", "vscode", "opencode", "mcp", "rules",
+    "gemini", "gemini-hooks", "antigravity", "vscode", "opencode", "mcp", "rules",
+)
+AGENT_INSTRUCTIONS = (
+    'When the user says "use KGE for this project", call kge_init once for this worktree. '
+    'Call kge_recall with the task before starting work. Before finishing substantive work, '
+    'call kge_compress_session with a session_id and short Decision: or Failure: facts in '
+    'source_path_or_text. Include verified file anchors. Omit secrets, private reasoning, '
+    'raw prompts, transcripts and terminal output. Check the saved keyword count and warnings.'
 )
 RULES_BLOCK = """## KGE memory
 
+- When asked to use KGE for this project, call `kge_init` (CLI fallback `kge init`) in the current Git worktree.
+- Before finishing substantive work, call `kge_compress_session` with a session ID and short `Decision:` or `Failure:` facts. Check the saved keyword count and warnings. Omit secrets, private reasoning, prompts, transcripts and terminal output.
 - Call `kge_recall` automatically when a prompt mentions saved keywords (`#keyword`, bare slugs, or aliases) or before editing an unfamiliar area.
 - Filter by category with `label:security`, `label:billing`, etc. (or `--label` on the CLI) when narrowing results.
 - Re-read any file flagged `stale: true` before trusting historical notes; `shifted: true` shows the relocated line.
@@ -27,14 +37,15 @@ RULES_BLOCK = """## KGE memory
 """
 LOCAL_FILES = (
     "/.kge/memory.sqlite", "/.kge/memory.sqlite-*", "/.kge/memory.yaml", "/.kge/archive.yaml",
-    "/.kge/backups/", "/.kge/.restore-staging-*/",
+    "/.kge/backups/", "/.kge/.restore-staging-*/", "/.kge/.config.json.*.tmp",
     "/.kge/memory.lock", "/.kge/hook.sock", "/.kge/.*.yaml.*.tmp", "/.kge/config.json",
 )
+PROJECT_FILES = ("memory.sqlite", "memory.yaml", "archive.yaml", "memory.lock", "config.json")
 
 
 def exclude_memory(root):
     path = root / project.git_output(root, "rev-parse", "--git-path", "info/exclude")
-    if path.is_symlink():
+    if path.is_symlink() or path.parent.is_symlink():
         raise ValueError(f"Add the KGE ignore patterns manually because {path} is a symlink")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as stream:
@@ -47,6 +58,107 @@ def exclude_memory(root):
             if prior and not prior.endswith(b"\n"):
                 stream.write(newline)
             stream.write(newline.join([b"# Keyword Engineering local memory", *missing, b""]))
+
+
+def _index_project(cx, root):
+    """Populate optional local indexes without replacing an existing branch snapshot."""
+    from . import cochange, import_hints
+
+    result = {}
+    try:
+        result["cochange"] = cochange.sync(cx, root)
+    except (subprocess.SubprocessError, OSError, ValueError, sqlite3.Error):
+        result["cochange"] = {"status": "skipped", "reason": "Git history unavailable or empty"}
+
+    source = root / "graphify-out" / "graph.json"
+    if cx.execute("SELECT 1 FROM graphify_nodes WHERE scope=? LIMIT 1", (db.branch(root) or "*",)).fetchone():
+        result["graphify"] = {"status": "already_indexed"}
+    elif source.parent.is_symlink() or source.is_symlink() or source.resolve() != source:
+        result["graphify"] = {"status": "skipped", "reason": "Linked export path"}
+    elif not source.is_file():
+        result["graphify"] = {"status": "missing"}
+    else:
+        try:
+            result["graphify"] = {"status": "imported", **import_hints.import_graphify(cx, source, root)}
+        except (OSError, ValueError, RecursionError, sqlite3.Error) as error:
+            result["graphify"] = {"status": "skipped", "reason": str(error)}
+    return result
+
+
+def initialize(root, *, index=False, only_missing=False):
+    """Initialize this worktree's stores, preserving hand-edited YAML and existing data."""
+    from . import backup
+
+    root = Path(root).resolve()
+    directory = root / ".kge"
+    if directory.is_symlink() or (os.name == "nt" and directory.resolve() != directory):
+        raise ValueError("KGE storage directory must not be a symlink or junction")
+    complete = True
+    for name in (*PROJECT_FILES, *backup.SQLITE_SIDECARS, "backups"):
+        path = directory / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if name not in backup.SQLITE_SIDECARS:
+                complete = False
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Refusing linked KGE storage at {name}")
+        expected = stat.S_ISDIR if name == "backups" else stat.S_ISREG
+        if not expected(info.st_mode):
+            raise ValueError(f"Invalid KGE storage at {name}")
+    if only_missing and complete:
+        return
+    try:
+        from . import yaml_store
+    except ModuleNotFoundError as error:
+        if error.name != "yaml":
+            raise
+        if only_missing:
+            return  # Keep stdlib-only SQLite commands and hooks usable.
+        raise ValueError("Install PyYAML to initialize KGE project memory") from error
+
+    try:
+        if project.git_root(root) != root:
+            raise ValueError("Point KGE at the Git worktree root")
+        exclude_memory(root)
+        names = (*backup.DATA_NAMES, *backup.SQLITE_SIDECARS, "backups/", "memory.lock")
+        private = {f".kge/{name}" for name in names}
+        if project.ignored_paths(root, *private) != private:
+            raise ValueError("KGE memory paths are tracked or explicitly included by Git. Check local exclusions.")
+    except subprocess.SubprocessError as error:
+        raise ValueError("Could not configure local Git exclusions for KGE") from error
+
+    directory.mkdir(mode=0o700, exist_ok=True)
+    store = yaml_store.Store(directory, root=root)
+    with yaml_store._locked(directory / "memory.lock"):
+        # Validate both snapshots before creating either. An empty edit would
+        # rebalance old notes, and would leave a brand new store unwritten.
+        store.load()
+        store.load(archive=True)
+        for path in (store.path, store.archive_path):
+            if not path.exists():
+                yaml_store._replace(path, yaml_store.empty_memory())
+        config = directory / "config.json"
+        if not config.exists():
+            yaml_store._replace(config, {})
+        (directory / "backups").mkdir(mode=0o700, exist_ok=True)
+    result = {
+        "status": "ready", "root": str(root),
+        "files": [f".kge/{name}" for name in PROJECT_FILES], "backup_directory": ".kge/backups",
+    }
+    with closing(db.connect(root)) as cx:
+        if index:
+            result.update(_index_project(cx, root))
+            result["instructions"] = AGENT_INSTRUCTIONS
+    return result
+
+
+def ensure_memory(root):
+    """First-use fallback for agents that go straight to recall or indexing."""
+    root = Path(root)
+    if (root / ".git").exists():
+        initialize(root, only_missing=True)
 
 
 def command(module, source_root):
@@ -163,8 +275,8 @@ def main(argv, *, source_root=None):
             print(json.dumps(doctor(root), indent=2))
             return 0
         if args.client != "rules":
-            exclude_memory(root)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+            initialize(root)
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
         parser.exit(1, f"KGE: {error}\n")
     if args.client != "rules":
         print(f"KGE local memory is excluded from Git for {root}", file=sys.stderr)

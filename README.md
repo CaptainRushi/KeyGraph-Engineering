@@ -70,12 +70,34 @@ docker run --rm --user "$(id -u):$(id -g)" \
   ghcr.io/captainrushi/keygraph-engineering:2.3.1 doctor
 ```
 
+### Ask your agent to use KGE
+
+Once KGE is installed and connected to the project's MCP client, tell your agent **“Use KGE for this project.”** The server advertises `kge_init` and instructs the agent to call it with no arguments. Terminal-capable agents can run `kge init` from the checkout instead. The result includes the absolute worktree root so you can check which checkout received the memory.
+
+KGE creates the following local files and registers them in Git’s local exclusions. Repeating setup fills in missing files while preserving saved notes and configuration.
+
+| Path | Purpose |
+| --- | --- |
+| `.kge/memory.yaml` | Active keywords, aliases and session summaries |
+| `.kge/archive.yaml` | Archived notes |
+| `.kge/memory.sqlite` | Session history, checkpoints, verification receipts and graph indexes |
+| `.kge/memory.lock` | Coordination between writers |
+| `.kge/config.json` | Optional settings, initially an empty object |
+| `.kge/backups/` | Directory for snapshots created on durable writes |
+
+`kge_init` also checks recent Git history for files that change together. If the current branch has no Graphify snapshot, it imports an existing `graphify-out/graph.json` in place. It never runs Graphify or regenerates the export. An empty Git history or missing export leaves memory usable. Check the returned `cochange` and `graphify` fields for results.
+
+Client setup, first recall, note or checkpoint saves, co-change sync and direct Graphify imports also prepare missing memory files in a Git checkout. The initial YAML contains empty sections until a real save. Listing MCP tools or printing `kge setup rules` leaves the checkout untouched.
+
+The MCP instructions ask agents to recall task context and save short, sanitized facts with `kge_compress_session` before finishing substantive work. Clients such as Antigravity rely on the agent following these instructions. For clients that ignore server instructions, add the output of `kge setup rules` to the workspace rules. A session that closes before the agent saves may have no summary. For lifecycle capture in supported clients, configure the hooks below.
+
 ### Connect your coding agent
 
-Open a terminal in the Git project the agent will work on. Run `kge doctor` to check Git, Python, SQLite and PyYAML. Then run the setup command for your client. Setup adds local KGE data paths to Git's local exclude file and prints a configuration snippet. Merge the snippet into the existing settings, then restart or reload the client. Absolute paths in the snippet tie that server to the selected project and Python installation. Run setup again if either moves.
+Open a terminal in the Git project the agent will work on. Run `kge doctor` to check Git, Python, SQLite and PyYAML. Then run the setup command for your client. Client setup prepares local memory and prints a configuration snippet. Merge the snippet into the existing settings, then restart or reload the client. Absolute paths in the snippet tie that server to the selected project and Python installation. Run setup again if either moves.
 
 | Client | Generate configuration | Where to put it |
 | --- | --- | --- |
+| Antigravity | `kge setup antigravity` | Merge the `kge` entry into the client’s existing `mcpServers` settings |
 | Codex | `kge setup codex` | Project `.codex/config.toml` |
 | Claude Code | `kge setup claude` | Project `.mcp.json` |
 | Claude Code hooks | `kge setup claude-hooks` | Project `.claude/settings.json` |

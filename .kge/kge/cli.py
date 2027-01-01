@@ -1,4 +1,4 @@
-"""Read Codex lifecycle hook JSON on stdin and write hook JSON on stdout."""
+"""Use 'kge init' to prepare local project memory and index existing project data."""
 
 import json
 from pathlib import Path
@@ -61,7 +61,7 @@ HISTORY_COMMANDS = (
     "session-delete", "history", "memory-history", "health", "memory-health",
     "backup", "backup-list", "backup-validate", "restore", "doctor", "migrate-legacy",
 )
-COMMANDS = (*HOOKS, "stats", "cochange", "daemon", "import-graphify", "graphify-index", "graphify-query",
+COMMANDS = (*HOOKS, "init", "stats", "cochange", "daemon", "import-graphify", "graphify-index", "graphify-query",
             "work-save", "work-resume", *HISTORY_COMMANDS)
 NON_EXECUTION_FLAGS = frozenset({
     "--help", "--version", "--collect-only", "--collectonly", "--co", "--list", "--list-tests",
@@ -1000,10 +1000,22 @@ def main():
         parser.exit(1, f"KGE: {error}\n")
     if args.command == "daemon":
         return daemon_main(root, args.idle_seconds)
+    if args.command == "init":
+        from . import onboarding
+
+        if args.source is not None:
+            parser.error("Use --root PATH to select a Git project")
+        try:
+            print(json.dumps(onboarding.initialize(project.git_root(root), index=True), indent=2))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            parser.exit(1, f"KGE: {error}\n")
+        return 0
     if args.command in ("work-save", "work-resume"):
-        from . import work
+        from . import onboarding, work
 
         try:
+            if args.command == "work-save":
+                onboarding.ensure_memory(root)
             with closing(db.connect(root)) as cx:
                 if args.command == "work-save":
                     if args.source is None:
@@ -1057,10 +1069,12 @@ def main():
             parser.error("graphify-index takes the repository from --root or the installed checkout")
         if args.command in ("import-graphify", "graphify-query") and not args.source:
             parser.error("Expected a JSON export for import-graphify or a symbol for graphify-query")
-        from . import import_hints, source_graph
+        from . import import_hints, onboarding, source_graph
         import subprocess
 
         try:
+            if args.command != "graphify-query":
+                onboarding.ensure_memory(root)
             if args.command == "graphify-index":
                 subprocess.run(["graphify", "extract", ".", "--code-only"], cwd=root,
                                stdout=sys.stderr, check=True)
@@ -1193,6 +1207,10 @@ def yaml_main(default_root=None):
     command = options.pop("command")
     try:
         client = tools.for_root(root.resolve() if root is not None else _default_root())
+        if command in ("kge_recall", "save", "kge_save", "kge_compress_session", "hook-yaml"):
+            from . import onboarding
+
+            onboarding.ensure_memory(client.root)
         if command == "hook-yaml":
             result = client.hook(json.load(sys.stdin), options["event"])
         elif command == "show":
@@ -1315,6 +1333,10 @@ def execute(command, root, cap, window, start, event, *, connection=None, accept
         edits, checks = tool_observation(root, event)
         if not edits and not checks and not observed_pin(event):
             return {}
+    if command in ("cochange", "hook-session-start", "hook-pre-prompt"):
+        from . import onboarding
+
+        onboarding.ensure_memory(root)
     with (nullcontext(connection) if connection is not None else closing(db.connect(root))) as cx:
         if command == "hook-session-start":
             result = session_start(cx, event, cap, window, root)

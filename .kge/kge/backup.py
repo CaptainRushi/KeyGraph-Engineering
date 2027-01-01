@@ -1190,6 +1190,17 @@ def restore_backup(root, backup_id_or_path, *, dry_run=False, confirm=False):
 
 def _check_gitignore(root):
     gitignore = Path(root) / ".gitignore"
+    if (Path(root) / ".git").exists():
+        import subprocess
+        from . import project
+
+        try:
+            backups, staging = ".kge/backups/", ".kge/.restore-staging-test/"
+            ignored = project.ignored_paths(root, backups, staging)
+            return {"exists": gitignore.is_file(), "backups_ignored": backups in ignored,
+                    "staging_ignored": staging in ignored}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     if not gitignore.is_file():
         return {"exists": False, "backups_ignored": False, "staging_ignored": False}
     try:
@@ -1329,8 +1340,21 @@ def _pending_legacy_summary(root, cx=None):
         "yaml_present": any((kge_dir / name).is_file() for name in YAML_NAMES),
         "pending": False,
     }
+    # Initialization creates valid empty stores before the first note.
+    yaml_pending = summary["yaml_present"]
+    if yaml_pending:
+        try:
+            from . import yaml_store
+
+            store = yaml_store.Store(kge_dir, root=root)
+            yaml_pending = any(
+                data["keywords"] or data["sessions"]
+                for data in (store.load(), store.load(archive=True))
+            )
+        except (ImportError, OSError, ValueError):
+            pass  # Leave unrecognized legacy data flagged for review.
     if not sqlite_path.is_file() or sqlite_path.is_symlink():
-        summary["pending"] = summary["yaml_present"]
+        summary["pending"] = yaml_pending
         return summary
     own_cx = None
     active_cx = cx
@@ -1359,7 +1383,7 @@ def _pending_legacy_summary(root, cx=None):
             or (summary["work_checkpoints"] > 0 and summary["checkpoint_revisions"] == 0)
             or (summary["check_receipts"] > 0 and summary["verification_history"] == 0)
             or (summary["nodes"] > 0 and summary["memory_revisions"] == 0)
-            or summary["yaml_present"]
+            or yaml_pending
         )
         return summary
     finally:
