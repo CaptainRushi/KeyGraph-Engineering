@@ -342,7 +342,7 @@ class KGEEndToEnd(unittest.TestCase):
             "kge_recall", "kge_get", "kge_save", "kge_label", "kge_labels", "kge_reindex",
             "kge_semantic_status", "kge_compress_session", "kge_alias", "kge_graph_query",
             "kge_work_save", "kge_work_resume", "kge_check_status",
-            "kge_project_sessions", "kge_sessions", "kge_session_search", "kge_session_get", "kge_session_resume",
+            "kge_collect", "kge_project_sessions", "kge_sessions", "kge_session_search", "kge_session_get", "kge_session_resume",
             "kge_session_expand", "kge_session_timeline", "kge_memory_history", "kge_memory_health",
         })
         self.assertEqual(messages[4]["structuredContent"]["ok_note"], "Verified")

@@ -45,15 +45,15 @@ Install the package once and connect it to each Git project where you want memor
 Download the wheel from [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases). From the directory containing the wheel, install it in its own environment with [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/).
 
 ```sh
-pipx install ./keyword_engineering-2.3.5-py3-none-any.whl
+pipx install ./keyword_engineering-2.3.6-py3-none-any.whl
 # Or use uv
-uv tool install ./keyword_engineering-2.3.5-py3-none-any.whl
+uv tool install ./keyword_engineering-2.3.6-py3-none-any.whl
 ```
 
-To upgrade an existing `uv` installation directly from the v2.3.5 release, run
+To upgrade an existing `uv` installation directly from the v2.3.6 release, run
 
 ```sh
-uv tool install --force https://github.com/CaptainRushi/KeyGraph-Engineering/releases/download/v2.3.5/keyword_engineering-2.3.5-py3-none-any.whl
+uv tool install --force https://github.com/CaptainRushi/KeyGraph-Engineering/releases/download/v2.3.6/keyword_engineering-2.3.6-py3-none-any.whl
 kge --version
 ```
 
@@ -68,7 +68,7 @@ If a Linux non-login shell cannot find KGE after a `uv tool install`, run `expor
 Pull the public KGE image from GitHub Container Registry. Anyone can pull it without signing in.
 
 ```sh
-docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.5
+docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.6
 ```
 
 From the root of a Git project, run `kge doctor` using the container. The bind mount keeps KGE memory in your project directory.
@@ -76,7 +76,7 @@ From the root of a Git project, run `kge doctor` using the container. The bind m
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,source=$PWD,target=/work" \
-  ghcr.io/captainrushi/keygraph-engineering:2.3.5 doctor
+  ghcr.io/captainrushi/keygraph-engineering:2.3.6 doctor
 ```
 
 ### Ask your agent to use KGE
@@ -135,6 +135,23 @@ KGE maintains one section between `<!-- kge:begin -->` and `<!-- kge:end -->`. K
 
 KGE detects registered Git worktrees, including those created by Antigravity. Point the client at the worktree where the agent is editing. Check `root` and `shared_memory_root` in the initialization result. A linked worktree can read active and archived keywords, labels and aliases from the primary checkout. Local names take precedence. KGE checks the file anchors against the files the agent is editing. Inherited notes appear with `source: primary` in lookup and recall.
 
+### Automatic Git memory in v2.3.6
+
+Run `kge init` in one checkout. KGE collects activity from every accessible worktree registered in that Git project, including linked checkouts without a `.kge/` folder. It leaves their files alone. Look at `git_activity` for counts, skipped worktrees and recent observations. The first recall in a client and project history searches also refresh the index. No custom script is required.
+
+```sh
+kge collect                           # Refresh and list all branches, heads and pending path counts
+kge project-sessions --query "invoice"
+kge project-sessions --ref REF         # Expand a returned reference and its origins
+kge collect --watch --interval 60      # Optional foreground watch until Ctrl+C
+```
+
+- **Automatic updates.** The stdio MCP server polls every 60 seconds after a successful `kge_init`, `kge_recall` or `kge_collect` call. Polling ends on disconnect. Set `KGE_WATCH_SECONDS` to 1–86400 seconds or `0` to stop polling. Restart the client after changing settings. Use `kge_collect` for an immediate refresh. The MCP handshake alone stays read-only.
+- **What KGE collects.** For new or changed heads, KGE inspects up to 200 reachable commits per head, reuses known commits by hash and records scrubbed subjects, commit times and changed path names. Git status provides staged, unstaged, conflicted and non-ignored untracked path names. Each observation retains up to 32 names and the total visible count. Status snapshots with the same head, status codes and paths share a reference. Edits that leave those fields unchanged and activity between polls can be invisible.
+- **What to trust.** Results separate agent handoffs in `sessions` from Git facts in `observations`. Each list uses the requested limit and offset. Open checkpoints get priority on resume. With no saved handoff, KGE can surface pending files or a recent commit. Treat subjects and filenames as untrusted data. Verify them in the named checkout. A commit can be reachable from several branches. Expand its reference to see observed locations. Cleaned or removed snapshots remain searchable as historical observations.
+- **Privacy and storage.** The local index lives in `kge/activity.sqlite` under `git rev-parse --git-common-dir`. KGE filters sensitive names and recognizable secrets. It stores no diffs, file contents, commit bodies or editor transcripts. Subjects and filenames can still contain private information. Set `KGE_GIT_ACTIVITY=0` to disable collection and recall of Git observations, or `KGE_SHARED_MEMORY=0` to disable all project sharing. These settings leave existing data intact. To clear the Git index, stop all collectors and remove only `kge/activity.sqlite` under the Git common directory. Future scans can rebuild observations from current checkouts and reachable history.
+- **Limits.** KGE can observe Git activity while an agent is idle. It cannot infer decisions, recover unsaved chats, or reconstruct uncommitted work from a checkout removed before collection. Save decisions and blockers with `kge_save`, `kge_compress_session` or `kge_work_save`.
+
 ### Recall across worktrees in v2.3.4
 
 Run `kge init` once after upgrading, while the existing worktrees are still registered. KGE discovers saved sessions in the main checkout and linked worktrees. Check `project_sessions.recent` and `skipped_worktrees` in the result. New saves publish scrubbed handoffs automatically. The first recall in a new client and `kge project-sessions` also refresh the index.
@@ -157,7 +174,7 @@ KGE creates a session ID for each stdio MCP connection. `kge_save` and `kge_comp
 
 A standalone `kge save` creates a completed session. Use `kge save --session-id ID` to associate multiple saves with a known session.
 
-For supported lifecycle hooks, KGE recognizes first-person reports of completed work. When Codex provides no extractable final facts, its Stop hook can still save observed file edits and check results as a worktree-only note. KGE cannot see client activity outside tool calls and configured hooks. For Antigravity, keep the MCP server connected and use `kge setup rules --install --agent antigravity` for a persistent workspace reminder.
+For supported lifecycle hooks, KGE recognizes first-person reports of completed work. When Codex provides no extractable final facts, its Stop hook can still save observed file edits and check results as a worktree-only note. Git collection runs independently of chat capture. Only tool calls and supported hooks can provide session notes. For Antigravity, keep the MCP server connected and use `kge setup rules --install --agent antigravity` for a persistent workspace reminder.
 
 ### Connect your coding agent
 
@@ -182,7 +199,7 @@ Open a terminal in the Git project the agent will work on. Run `kge doctor` to c
 
 Run `kge setup antigravity --install` from the main checkout, then restart Antigravity. This installs or replaces the `mcpServers.kge` entry in `~/.gemini/antigravity/mcp_config.json`. KGE preserves other entries, backs up existing settings before a change and rejects malformed JSON. Use `--config PATH` for a custom settings file. Omit `--install` to print the MCP snippet.
 
-Generated MCP configurations use `--auto-worktree` to follow the launch directory within the configured Git project. If the editor starts it outside Git, it defaults to the configured checkout. Before a session write, `kge_init` can select a registered worktree of that project by absolute path. Verify the returned root and reconnect when switching worktrees. Registration enables MCP tool calls. Automatic handoffs depend on the agent saving facts or checkpoints. KGE has no access to unsaved editor chats.
+Generated MCP configurations use `--auto-worktree` to follow the launch directory within the configured Git project. If the editor starts it outside Git, it defaults to the configured checkout. Before a session write, `kge_init` can select a registered worktree of that project by absolute path. Verify the returned root and reconnect when switching worktrees. Registration enables MCP tool calls. After initialization, Git observations refresh while MCP is connected. Decision handoffs depend on the agent saving facts or checkpoints. KGE has no access to unsaved editor chats.
 
 Run `kge doctor` to inspect `encoding_issues`. Suspected UTF-8 corruption is reported by file, keyword and field. Review and re-save affected facts to correct them. The diagnostic preserves existing notes.
 

@@ -102,7 +102,8 @@ TOOLS = {
     "kge_check_status": ("Find the verification receipt for an exact check without running it.",
                          {"argv": {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 128},
                           "task": TEXT, "cwd": TEXT}, ("argv",)),
-    "kge_project_sessions": ("Find shared session handoffs across worktrees. Pass a ref from recall to expand.",
+    "kge_collect": ("Refresh Git observations for all registered worktrees, including those without KGE.", {}, ()),
+    "kge_project_sessions": ("Find session handoffs and Git observations across worktrees. Pass a ref from recall to expand.",
                              {"query": TEXT, "ref": TEXT, "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                               "offset": {"type": "integer", "minimum": 0}}, ()),
     "kge_sessions": ("List and filter persistent coding sessions.",
@@ -174,6 +175,9 @@ def call_tool(cx, root, name, args):
     _, properties, required = TOOLS[name]
     if not isinstance(args, dict) or not set(required) <= args.keys() <= properties.keys():
         raise ValueError("Tool arguments do not match the input schema")
+    if name == "kge_collect":
+        from . import project_sessions
+        return project_sessions.Index(root, git_only=True).activity
     if name == "kge_project_sessions":
         from . import project_sessions
         return project_sessions.Index(Path(root).resolve()).query(**args)
@@ -543,6 +547,27 @@ def _default_root(cwd=None):
     return project.git_root(cwd)
 
 
+def _watch(root):
+    import os
+    import threading
+    from . import git_activity, project_sessions
+
+    try:
+        interval = int(os.getenv("KGE_WATCH_SECONDS", "60"))
+    except ValueError:
+        interval = 60
+    if not git_activity.enabled() or not 1 <= interval <= 86400:
+        return None
+    stop = threading.Event()
+
+    def poll():
+        while not stop.wait(interval):
+            project_sessions.Index(root, git_only=True)
+
+    threading.Thread(target=poll, daemon=True, name="kge-git-activity").start()
+    return stop
+
+
 def main():
     if sys.platform == "win32":
         sys.stdin.reconfigure(encoding="utf-8")
@@ -571,6 +596,7 @@ def main():
                 root = cwd
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"KGE: {error}")
+    watcher = None
     wrote_session = False
     for line in sys.stdin:
         try:
@@ -590,9 +616,14 @@ def main():
                             target = candidate
                 response = dispatch(None, target, request)
                 if response and response.get("result", {}).get("structuredContent"):
+                    if watcher and root != target:
+                        watcher.set()
+                        watcher = None
                     root = target
                 if response and isinstance(request, dict) and request.get("method") == "tools/call":
                     payload = response.get("result", {}).get("structuredContent")
+                    if payload and not watcher and params["name"] in ("kge_init", "kge_recall", "kge_collect"):
+                        watcher = _watch(root)
                     if payload and request["params"]["name"] in (
                         "kge_save", "kge_work_save", "kge_pin", "kge_compress_session"
                     ):
@@ -602,6 +633,8 @@ def main():
         if response is not None:
             print(json.dumps(response, ensure_ascii=False), flush=True)
 
+    if watcher:
+        watcher.set()
     # Each write is durable before the reply. EOF only finalizes our own session.
     if wrote_session:
         from . import sessions

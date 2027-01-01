@@ -182,11 +182,15 @@ def initialize(root, *, index=False, only_missing=False, install_rules=False, ag
             from . import project_sessions
             result["instructions"] = AGENT_INSTRUCTIONS
             history = project_sessions.Index(root)
-            recent = history.recall("resume")
+            recent = history.query(limit=2, prefer_open=True)
+            result["git_activity"] = {key: value for key, value in history.activity.items() if key != "worktrees"}
+            result["git_activity"]["recent"] = [{k: item[k] for k in (
+                "source", "ref", "worktree", "branch", "status", "summary", "next_action"
+            )} for item in recent["observations"]]
             result["project_sessions"] = {"enabled": bool(history.path), "skipped_worktrees": history.skipped,
                                           "recent": [{k: item[k] for k in (
                                               "ref", "worktree", "branch", "status", "summary", "next_action"
-                                          )} for item in recent]}
+                                          )} for item in recent["sessions"]]}
     return result
 
 
