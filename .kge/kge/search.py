@@ -1717,7 +1717,11 @@ def _inspect_backups_dir(kge_dir):
 
 
 def _check_gitignore_backups(root_path):
-    """Return True if .gitignore covers .kge/backups/."""
+    """Include Git local excludes when checking initialized projects."""
+    if (root_path / ".git").exists():
+        from . import backup
+
+        return backup._check_gitignore(root_path)["backups_ignored"]
     patterns_root = (
         ".kge/backups",
         ".kge/backups/",

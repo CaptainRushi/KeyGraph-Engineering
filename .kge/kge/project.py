@@ -13,6 +13,16 @@ def git_output(cwd, *args):
     return os.fsdecode(result.stdout.rstrip(b"\r\n"))
 
 
+def ignored_paths(root, *paths):
+    """Check effective ignore rules, including worktree-local Git exclusions."""
+    try:
+        return set(git_output(root, "check-ignore", "--", *paths).splitlines())
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:
+            return set()
+        raise
+
+
 def git_root(cwd=None):
     directory = Path(cwd or Path.cwd()).resolve()
     if not directory.is_dir():

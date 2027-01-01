@@ -12,7 +12,7 @@ if _source_script:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "kge"
 
-from . import __version__, db, graph, packer, verifier
+from . import __version__, db, graph, onboarding, packer, verifier
 
 YAML_TOOLS = (
     "kge_recall", "kge_get", "kge_save", "kge_label", "kge_labels",
@@ -33,6 +33,9 @@ RESOURCES = [
     }
 ]
 TOOLS = {
+    "kge_init": ('Use KGE for this project. Prepare local YAML, SQLite, backups and Git exclusions, '
+                 'sync recent Git history and import an existing Graphify export if needed. Safe to repeat.',
+                 {}, ()),
     "kge_expand": ("Read a node, inherited directives, live staleness and incident links.",
                    {"slug": TEXT, "max_tokens": BUDGET}, ("slug",)),
     "kge_expand_many": ("Read multiple nodes within one shared context budget.",
@@ -162,6 +165,11 @@ def call_tool(cx, root, name, args):
     _, properties, required = TOOLS[name]
     if not isinstance(args, dict) or not set(required) <= args.keys() <= properties.keys():
         raise ValueError("Tool arguments do not match the input schema")
+    if name == "kge_init":
+        return onboarding.initialize(root, index=True)
+    if cx is None and name in ("kge_recall", "kge_save", "kge_compress_session", "kge_work_save",
+                                "kge_pin", "kge_session_close", "kge_learn_alias"):
+        onboarding.ensure_memory(root)
     if name in YAML_TOOLS and "weight" not in args:
         try:
             from . import tools
@@ -461,6 +469,7 @@ def dispatch(cx, root, request):
     if method == "initialize":
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
+                  "instructions": onboarding.AGENT_INSTRUCTIONS,
                   "capabilities": {"tools": {}, "resources": {}}, "serverInfo": {"name": "kge", "version": __version__}}
     elif method == "ping":
         result = {}
