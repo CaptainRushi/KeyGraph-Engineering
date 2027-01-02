@@ -45,15 +45,15 @@ Install the package once and connect it to each Git project where you want memor
 Download the wheel from [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases). From the directory containing the wheel, install it in its own environment with [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/).
 
 ```sh
-pipx install ./keyword_engineering-2.3.7-py3-none-any.whl
+pipx install ./keyword_engineering-2.3.8-py3-none-any.whl
 # Or use uv
-uv tool install ./keyword_engineering-2.3.7-py3-none-any.whl
+uv tool install ./keyword_engineering-2.3.8-py3-none-any.whl
 ```
 
-To upgrade an existing `uv` installation directly from the v2.3.7 release, run
+To upgrade an existing `uv` installation directly from the v2.3.8 release, run
 
 ```sh
-uv tool install --force https://github.com/CaptainRushi/KeyGraph-Engineering/releases/download/v2.3.7/keyword_engineering-2.3.7-py3-none-any.whl
+uv tool install --force https://github.com/CaptainRushi/KeyGraph-Engineering/releases/download/v2.3.8/keyword_engineering-2.3.8-py3-none-any.whl
 kge --version
 ```
 
@@ -68,7 +68,7 @@ If a Linux non-login shell cannot find KGE after a `uv tool install`, run `expor
 Pull the public KGE image from GitHub Container Registry. Anyone can pull it without signing in.
 
 ```sh
-docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.7
+docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.8
 ```
 
 From the root of a Git project, run `kge doctor` using the container. The bind mount keeps KGE memory in your project directory.
@@ -76,7 +76,7 @@ From the root of a Git project, run `kge doctor` using the container. The bind m
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,source=$PWD,target=/work" \
-  ghcr.io/captainrushi/keygraph-engineering:2.3.7 doctor
+  ghcr.io/captainrushi/keygraph-engineering:2.3.8 doctor
 ```
 
 ### Ask your agent to use KGE
