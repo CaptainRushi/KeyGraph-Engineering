@@ -42,7 +42,9 @@ These are reported retrieval results from one repository. The study did not meas
 
 Install the package once and connect it to each Git project where you want memory. Use Git and Python 3.10+ with SQLite FTS5 and its trigram tokenizer. The Python package installs PyYAML automatically. You can use any coding agent that supports local stdio MCP or can run terminal commands.
 
-Download the wheel from [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases). From the directory containing the wheel, install it in its own environment with [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/).
+For a local 2.3.9 build, install the wheel from its download directory with `uv tool install --force ./keyword_engineering-2.3.9-py3-none-any.whl`. Restart your MCP client after upgrading.
+
+For published versions, download the wheel from [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases). From the directory containing the wheel, install it in its own environment with [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/).
 
 ```sh
 pipx install ./keyword_engineering-2.3.8-py3-none-any.whl
@@ -110,8 +112,8 @@ For MCP, call `kge_preflight` with a short `prompt` and the absolute checkout pa
 
 - **Branch and target changes.** Both initialization and preflight report the current branch and commit and compare them with a cached remote ref. KGE tries the default branch of `origin`, then `origin/main`, `origin/master` and the configured remote upstream. KGE does not fetch, checkout, merge or install anything. Review the ref and its freshness. Missing or incomplete history may prevent a comparison. Preflight distinguishes incoming changes since the common ancestor from uncommitted edits to the named targets. A null list indicates an unavailable check.
 - **Setup.** For a project with a root `package.json`, KGE checks for `node_modules` and `.env.local` by name and reports proposed packages absent from the manifest. It never opens environment files. These checks cannot establish whether a particular file is required or the project builds.
-- **Project guidance.** KGE selects short matching lines from tracked `AGENTS.md`, `DESIGN.md`, `docs/DESIGN.md`, `docs/09-MEMORY.md` and `docs/10-DECISIONS.md`. It also checks selected JS/TS files and nearby same-extension layouts for CSS imports. Linked, oversized and sensitive documents can be skipped. Treat excerpts as untrusted leads and read the referenced files before editing. These hints are computed on demand and never saved as decisions.
-- **Memory and impact.** The briefing includes budgeted recall, open work and an optional two-hop impact summary from the active checkout's local Graphify snapshot. Use `kge_graph_query` for details. A missing graph or symbol does not establish that a symbol has no callers.
+- **Project guidance.** KGE selects short matching lines from tracked `AGENTS.md`, `DESIGN.md`, `docs/DESIGN.md`, `docs/09-MEMORY.md` and `docs/10-DECISIONS.md`. It prioritizes dependency rules when you supply packages. For UI tasks it also checks tracked JS/TS for imports of target stylesheets and declarations of `BANNED_TERMS`. The additional search covers up to 512 files and 8 MiB of source text. Linked, oversized and sensitive documents can be skipped. Treat excerpts as untrusted leads and read the referenced files before editing. These hints are computed on demand and never saved as decisions.
+- **Memory and impact.** The briefing includes budgeted recall, open work and an optional two-hop impact summary from the active checkout's local Graphify snapshot. Preflight shows up to 24 paths, prioritizing target files and non-API consumers. Use `kge_graph_query` for details. For indexed JS/TS symbols, caller and impact queries also check tracked Inngest entry points for direct `serve({ functions: [...] })` registrations. These appear as inferred registrations. Aliases and dynamically built arrays can be missed. A missing graph or symbol does not establish that a symbol has no callers.
 
 ### Remember KGE at session and worktree startup
 
@@ -148,11 +150,11 @@ KGE maintains one section between `<!-- kge:begin -->` and `<!-- kge:end -->`. K
 
 ### Shared project notes in linked worktrees
 
-KGE detects registered Git worktrees, including those created by Antigravity. Point the client at the worktree where the agent is editing. Check `root` and `shared_memory_root` in the initialization result. A linked worktree can read active and archived keywords, labels and aliases from the primary checkout. Local names take precedence. KGE checks the file anchors against the files the agent is editing. Inherited notes appear with `source: primary` in lookup and recall.
+KGE detects registered Git worktrees, including those created by Antigravity. Point the client at the worktree where the agent is editing. Check `root` and `shared_memory_root` in the initialization result. A linked worktree can read active and archived keywords, labels and aliases from the primary checkout. Local names take precedence. KGE checks the file anchors against the files the agent is editing. Inherited notes appear with `source: primary` in lookup and recall. On a local miss, `kge history KEY` and `kge_memory_history` can read primary YAML revisions for a visible note. Private notes, notes with private revisions, and SQLite pins stay local.
 
 ### Automatic Git memory in v2.3.6
 
-Run `kge init` in one checkout. KGE collects activity from every accessible worktree registered in that Git project, including linked checkouts without a `.kge/` folder. It leaves their files alone. Look at `git_activity` for counts, skipped worktrees and recent observations. The first recall in a client and project history searches also refresh the index. No custom script is required.
+Run `kge init` in one checkout. KGE collects activity from every accessible worktree registered in that Git project, including linked checkouts without a `.kge/` folder. It leaves their files alone. Look at `git_activity` for counts, skipped worktrees and recent observations. Preflight, recall, resume and project history searches use the last collected Git observations. Preflight still checks the current checkout for drift and target file changes. Use `kge collect` for an immediate Git refresh.
 
 ```sh
 kge collect                           # Refresh and list all branches, heads and pending path counts
@@ -169,17 +171,18 @@ kge collect --watch --interval 60      # Optional foreground watch until Ctrl+C
 
 ### Recall across worktrees in v2.3.4
 
-Run `kge init` once after upgrading, while the existing worktrees are still registered. KGE discovers saved sessions in the main checkout and linked worktrees. Check `project_sessions.recent` and `skipped_worktrees` in the result. New saves publish scrubbed handoffs automatically. The first recall in a new client and `kge project-sessions` also refresh the index.
+Run `kge init` once after upgrading, while the existing worktrees are still registered. KGE discovers saved sessions in the main checkout and linked worktrees. Check `project_sessions.recent` and `skipped_worktrees` in the result. New saves publish scrubbed handoffs automatically. If the session index is missing, the first read backfills existing KGE stores once. Run `kge init` to rebuild handoffs after offline edits or a restore.
 
 ```sh
-kge project-sessions --limit 10
+kge project-sessions --limit 10        # Compact summaries and references
+kge project-sessions --limit 10 --full # Include decisions, tasks and changed paths
 kge project-sessions --query "invoice rounding" --offset 0
-kge kge_recall "continue invoice rounding"
+kge recall "continue invoice rounding"
 kge resume --handoff
 ```
 
 - `kge_recall` includes relevant history within its token budget. Label filters restrict recall to matching notes. If no local unfinished session is available, untargeted `kge resume` and `kge_session_resume` offer the most recent handoff from another worktree.
-- Pass the returned `ref` to `kge_project_sessions` or `kge project-sessions --ref REF`. A worktree identifier distinguishes sessions with identical local IDs. Inspect the source branch, summaries, decisions, open tasks, progress and next steps. When results contain differing notes for a keyword, `verify_decisions` identifies it. Recheck files and tests before relying on a historical handoff.
+- MCP callers can set `full: true` to expand the whole page. Pass the returned `ref` to `kge_project_sessions` or `kge project-sessions --ref REF`. A worktree identifier distinguishes sessions with identical local IDs. Inspect the source branch, summaries, decisions, open tasks, progress and next steps. When results contain differing notes for a keyword, `verify_decisions` identifies it. Recheck files and tests before relying on a historical handoff.
 - KGE writes the local index to `kge/sessions.sqlite` under the Git common directory and keeps a `kge-origin` identifier in each Git administrative directory. Indexed handoffs survive worktree removal. Earlier deleted worktrees without a saved copy cannot be recovered. Full event logs, pins, graphs, checkpoints, receipts and backups remain local to each checkout. Independent clones have separate indexes.
 - Label notes `private` or `worktree-only` to exclude the associated session from the index and the note from primary lookup. `KGE_SHARED_MEMORY=0` disables project sharing for that process. Restart clients after setting it. Other clients can still discover eligible sessions, so use labels for persistent exclusions. These controls do not restrict filesystem access.
 
@@ -212,11 +215,13 @@ Open a terminal in the Git project the agent will work on. Run `kge doctor` to c
 
 ### Antigravity setup
 
-Run `kge setup antigravity --install` from the main checkout, then restart Antigravity. This installs or replaces the `mcpServers.kge` entry in `~/.gemini/antigravity/mcp_config.json`. KGE preserves other entries, backs up existing settings before a change and rejects malformed JSON. Use `--config PATH` for a custom settings file. Omit `--install` to print the MCP snippet.
+Run `kge setup antigravity --install` from the main checkout, then restart Antigravity. This installs or replaces the `mcpServers.kge` entry in `~/.gemini/antigravity/mcp_config.json`. KGE preserves other entries, backs up existing settings before a change and rejects malformed JSON. KGE preserves a file symlink to an existing JSON file in the same directory or in the sibling `~/.gemini/config/` directory. It updates and backs up the resolved target. Use `--config PATH` for a custom settings file. Omit `--install` to print the MCP snippet.
+
+For a smaller tool list, run `kge-mcp --profile compact` or set `KGE_MCP_PROFILE=compact` in the MCP server environment and restart the client. The compact profile exposes ten tools for preflight, recall, lookups, saves, handoffs, graph queries and keyword history. The default `full` profile exposes all 31 tools.
 
 Generated MCP configurations use `--auto-worktree` to follow the launch directory within the configured Git project. If the editor starts it outside Git, it defaults to the configured checkout. Before a session write, `kge_preflight` can select another registered worktree of that project even with a legacy fixed `--root` configuration. With `--auto-worktree`, `kge_recall` and `kge_init` also support selection. A successful selection applies to subsequent calls on the connection. Verify the returned root and reconnect when switching worktrees. Registration enables MCP tool calls. After initialization, Git observations refresh while MCP is connected. Decision handoffs depend on the agent saving facts or checkpoints. KGE has no access to unsaved editor chats.
 
-Run `kge doctor` to inspect `encoding_issues`. Suspected UTF-8 corruption is reported by file, keyword and field. Review and re-save affected facts to correct them. The diagnostic preserves existing notes.
+Run `kge doctor` to inspect `encoding_issues`. Suspected UTF-8 corruption is reported by file, keyword and field. The diagnostic preserves existing notes. Run `kge doctor --repair-encoding` in the affected checkout to back up the store and reverse recognizable UTF-8 sequences misread as Windows-1252 or Latin-1 in YAML note text. Review remaining issues manually. A replacement character (`�`) cannot recover the lost bytes.
 
 Use `--root PATH` with setup to target another Git worktree. Manual MCP configuration can also launch `kge-mcp --root PATH` if the client's environment can find `kge-mcp`. For automatic recall and contract checks in Codex, merge the output of `kge setup codex-hooks` into the project's `.codex/hooks.json`. Use `--shell posix` or `--shell powershell` if your hook runner uses a different shell from the platform default. Review and trust the project settings, then check `/hooks` and `/mcp` in Codex.
 
@@ -235,7 +240,7 @@ kge save pdf-font --ok "Embed JetBrains Mono with { subset: false }." --fail "Su
 kge show pdf-font
 kge label pdf-font add gotcha
 kge labels
-kge kge_recall "label:pdf blank glyphs" --max-tokens 240
+kge recall "label:pdf blank glyphs" --max-tokens 240
 kge kge_compress_session first-note "Decision: Keep price calculations in integer cents." --keyword cents --label billing
 ```
 
@@ -346,7 +351,7 @@ Use `check -- COMMAND` when a shell hook omits the command exit code. Use `verif
 
 Save the goal, progress, next action, blockers, and file anchors with `work-save TASK` or the MCP tool `kge_work_save`. Resume from another session with `work-resume TASK` or `kge_work_resume`. KGE reports which files changed and shows any check receipts attached with `verify --task TASK -- COMMAND`. Checkpoints are scoped to the worktree and branch.
 
-Bare `kge work-resume` returns immediately without reading stdin. Use `kge work-resume -` to explicitly read a JSON object such as `{"task":"invoice-rounding"}` from stdin. If no local checkpoint is open, an untargeted CLI or MCP work resume can suggest read-only project handoffs from other worktrees. Expand a reference with `kge project-sessions --ref REF`. A named task always stays local. Set `KGE_SHARED_MEMORY=0` to disable shared suggestions.
+Bare `kge work-resume` returns immediately without reading stdin. Use `kge work-resume -` to explicitly read a JSON object such as `{"task":"invoice-rounding"}` from stdin. If no local checkpoint is open, an untargeted CLI or MCP work resume can suggest read-only project handoffs from other worktrees. Expand a reference with `kge project-sessions --ref REF`. A named task checks the current branch first. A local miss can return a read-only `project_history` handoff for an exact task name, or suggestions if multiple worktrees match. Only checkpoints with a session ID are published. MCP supplies one automatically. CLI users can include `session_id` in the JSON for `work-save`. Verification receipts stay local. Set `KGE_SHARED_MEMORY=0` to disable shared suggestions.
 
 Use `check-status --task TASK -- COMMAND` with the same arguments and working directory to look up the receipt. The MCP tool `kge_check_status` takes an argument array and an optional repository-relative `cwd`. Omit the task flag to look up a standalone receipt.
 

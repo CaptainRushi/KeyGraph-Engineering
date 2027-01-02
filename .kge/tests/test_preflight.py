@@ -106,7 +106,8 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(result["structuredContent"]["root"], str(self.linked))
         self.assertEqual(brief["structuredContent"]["work"]["status"], "project_history")
         self.assertEqual(suggested["structuredContent"]["suggestions"][0]["next"], "Verify mobile layout")
-        self.assertEqual(named["structuredContent"]["status"], "missing")
+        self.assertEqual(named["structuredContent"]["status"], "project_history")
+        self.assertEqual(named["structuredContent"]["goal"], "Dashboard integration")
         self.assertFalse(saved.get("isError"))
         self.assertTrue(locked["isError"])
         self.assertIn("units", (self.linked / ".kge/memory.yaml").read_text())
@@ -172,3 +173,91 @@ class PreflightTests(unittest.TestCase):
         except OSError:
             self.skipTest("Symlinks unavailable")
         self.assertNotIn("warm ivory", str(preflight.run(self.linked, "Dashboard")))
+
+    def test_cached_reads_no_git_collection_or_sibling_sync(self):
+        self.cli("init", cwd=self.root)
+        self.cli("save", "invoice", "--ok", "Use integer cents", cwd=self.root)
+        with patch("kge.git_activity.collect", side_effect=AssertionError("unexpected Git scan")), \
+             patch("kge.project_sessions._sync", side_effect=AssertionError("unexpected backfill")):
+            brief = preflight.run(self.linked, "Continue invoice")
+            self.assertTrue(brief["git_activity"]["cached"])
+            self.assertIn("integer cents", brief["recall"])
+            for name in ("kge_work_resume", "kge_session_resume", "kge_project_sessions"):
+                result = mcp_server.call_tool(None, self.linked, name, {})
+                if name == "kge_project_sessions":
+                    self.assertNotIn("decisions", result["sessions"][0])
+                    self.assertNotIn("files", result["observations"][0])
+                    ref = result["sessions"][0]["ref"]
+                    expanded = mcp_server.call_tool(None, self.linked, name, {"ref": ref})
+                    self.assertIn("decisions", expanded["sessions"][0])
+
+    def test_primary_history_respects_local_override_and_privacy(self):
+        def history(keyword, **kwargs):
+            return mcp_server.call_tool(None, self.linked, "kge_memory_history", {"keyword": keyword, **kwargs})
+
+        self.cli("save", "cents", "--ok", "Old rule", cwd=self.root)
+        self.cli("save", "cents", "--ok", "New rule", cwd=self.root)
+        inherited = history("cents", offset=1, limit=1)
+        self.assertEqual(inherited["source"], "primary")
+        self.assertEqual(inherited["total"], 2)
+        self.assertEqual(inherited["revisions"][0]["new"]["ok"], "Old rule")
+        self.assertNotIn("sessions", inherited["revisions"][0]["new"])
+        self.assertEqual(history("cents", store="sqlite")["total"], 0)
+        with patch.dict(os.environ, {"KGE_SHARED_MEMORY": "0"}):
+            self.assertEqual(history("cents")["total"], 0)
+        for label in ("private", "worktree-only"):
+            self.cli("save", label, "--ok", "Hidden", "--label", label, cwd=self.root)
+            self.assertEqual(history(label)["total"], 0)
+            self.cli("label", label, "rm", label, cwd=self.root)
+            self.assertEqual(history(label)["total"], 0)
+        self.cli("save", "cents", "--ok", "Use a local rule")
+        self.assertEqual(self.cli("history", "cents")["total"], 1)
+        self.assertNotIn("Old rule", str(history("cents")))
+
+    def test_targeted_guidance_and_registration_impact(self):
+        for name, text in {
+            "AGENTS.md": "Dashboard layout styles and theme\n" * 17 + "Ask before adding a dep.",
+            "components/scan-telemetry-section.tsx": "\n" * 24 + 'import "@/app/astryx.css";',
+            "lib/copy.ts": 'export const BANNED_TERMS = ["example"]',
+            "app/api/inngest/route.ts": (
+                'import { serve } from "inngest/next";\n'
+                'serve({ client, functions: [\n  fullPlatformScan, regenerateBlock,\n'
+                '  /* commentedOut, */ otherTask, "commentedOut"\n] });'),
+        }.items():
+            path = self.linked / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.git("add", ".", cwd=self.linked)
+        graph = self.linked / "graphify-out/graph.json"
+        graph.parent.mkdir()
+        symbols = ["fullPlatformScan", "regenerateBlock", "commentedOut"]
+        nodes = [{"id": k, "label": k, "path": "lib/jobs.ts"} for k in symbols]
+        routes = [f"app/api/{i}/route.ts" for i in range(12)] + ["components/view.tsx"]
+        nodes.extend({"id": path, "label": path, "path": path} for path in routes)
+        graph.write_text(json.dumps({"nodes": nodes, "links": [
+            {"source": path, "target": symbols[0], "relation": "calls"} for path in routes]}))
+        self.cli("save", "tractiondiff-blockers", "--ok", "Check billing first", cwd=self.root)
+        brief = preflight.run(self.linked, "Add dashboard layout styles", ["app/astryx.css"], ["charts"], symbols[0])
+        self.assertIn("tractiondiff-blockers", brief["recall"])
+        self.assertIn("AGENTS.md:18", str(brief["guidance"]["hints"]))
+        self.assertIn("BANNED_TERMS", str(brief["guidance"]["hints"]))
+        self.assertIn("scan-telemetry-section.tsx:25", str(brief["guidance"]["css_imports"]))
+        self.assertEqual(brief["impact"]["files"][0], routes[-1])
+        self.assertEqual(len(brief["impact"]["files"]), 14)
+
+        def query(name):
+            return mcp_server.call_tool(None, self.linked, "kge_graph_query", {"symbol": name})
+
+        self.assertEqual(query(symbols[1])["related"][0]["call_site"], "app/api/inngest/route.ts:3")
+        self.assertFalse(query(symbols[2])["related"])
+
+    def test_named_shared_checkpoint_by_exact_name_and_local_precedence(self):
+        self.cli("work-save", "tax", payload='{"goal":"Calculate tax","session_id":"tax-a"}', cwd=self.root)
+        self.cli("work-save", "tax-rates", payload='{"goal":"Collect rates","session_id":"tax-b"}', cwd=self.root)
+        self.assertEqual(self.cli("work-resume", "tax")["goal"], "Calculate tax")
+        self.assertEqual(self.cli("work-resume", "rate")["status"], "missing")
+        with patch.dict(os.environ, {"KGE_SHARED_MEMORY": "0"}):
+            result = mcp_server.call_tool(None, self.linked, "kge_work_resume", {"task": "tax"})
+            self.assertEqual(result["status"], "missing")
+        self.cli("work-save", "tax", payload='{"goal":"Test tax locally"}')
+        self.assertEqual(self.cli("work-resume", "tax")["goal"], "Test tax locally")

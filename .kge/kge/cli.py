@@ -730,6 +730,7 @@ def history_main(command, arguments):
     elif command == "project-sessions":
         parser.add_argument("--query", default="")
         parser.add_argument("--ref", default="")
+        parser.add_argument("--full", action="store_true", help="Include all handoff and Git details")
         parser.add_argument("--limit", type=int, default=10)
         parser.add_argument("--offset", type=int, default=0)
     elif command == "sessions":
@@ -796,7 +797,10 @@ def history_main(command, arguments):
         parser.add_argument("--store", choices=db.MEMORY_REVISION_STORES)
         parser.add_argument("--limit", type=int, default=25)
         parser.add_argument("--offset", type=int, default=0)
-    elif command in ("health", "memory-health", "backup-list", "doctor"):
+    elif command == "doctor":
+        parser.add_argument("--repair-encoding", action="store_true",
+                            help="Back up and repair reversible UTF-8 corruption in YAML notes")
+    elif command in ("health", "memory-health", "backup-list"):
         pass
     elif command == "backup":
         parser.add_argument("--output")
@@ -834,7 +838,8 @@ def history_main(command, arguments):
                 return 0
         elif command == "project-sessions":
             from . import project_sessions
-            result = project_sessions.Index(root).query(args.query, args.ref, args.limit, args.offset)
+            result = project_sessions.Index(root, cached=True).listing(
+                args.query, args.ref, args.limit, args.offset, args.full)
         elif command == "backup":
             from . import backup
 
@@ -866,7 +871,10 @@ def history_main(command, arguments):
         elif command == "doctor":
             from . import backup, onboarding
 
+            repair = backup.repair_encoding(root) if args.repair_encoding else None
             result = {**onboarding.doctor(root), **backup.doctor(root)}
+            if repair:
+                result["encoding_repair"] = repair
         elif command == "session-delete":
             from . import backup, sessions
 
@@ -934,8 +942,8 @@ def history_main(command, arguments):
                 elif command in ("history", "memory-history"):
                     from . import search
 
-                    result = search.memory_history(
-                        cx, args.keyword, store=args.store, limit=args.limit, offset=args.offset
+                    result = search.project_memory_history(
+                        cx, root, args.keyword, store=args.store, limit=args.limit, offset=args.offset
                     )
                 elif command in ("health", "memory-health"):
                     from . import search
@@ -977,7 +985,7 @@ def main():
 
         return onboarding.main(sys.argv[1:], source_root=db.ROOT if _source_script and not _is_pkg else None)
     if len(sys.argv) > 1 and (sys.argv[1].startswith("kge_") or sys.argv[1] in (
-        "hook-yaml", "save", "show", "label", "labels", "reindex", "semantic-status"
+        "hook-yaml", "recall", "save", "show", "label", "labels", "reindex", "semantic-status"
     )):
         return yaml_main()
     if len(sys.argv) > 1 and sys.argv[1] in ("verify", "check-status"):
@@ -1121,7 +1129,7 @@ def main():
                 source = Path(args.source)
             with closing(db.connect(root)) as cx:
                 if args.command == "graphify-query":
-                    result = source_graph.query(cx, db.branch(root), args.source, args.kind, args.depth, args.limit)
+                    result = source_graph.query(cx, db.branch(root), args.source, args.kind, args.depth, args.limit, root=root)
                 else:
                     result = import_hints.import_graphify(cx, source, root, source_id=args.source_id)
                 db.maintain(cx, root)
@@ -1194,12 +1202,12 @@ def yaml_main(default_root=None):
     commands = argparse.ArgumentParser(description="KGE YAML memory tools")
     subcommands = commands.add_subparsers(dest="command", required=True)
     all_cmds = (
-        *tools.YAML_TOOLS, "hook-yaml", "save", "show", "label", "labels", "reindex", "semantic-status"
+        *tools.YAML_TOOLS, "hook-yaml", "recall", "save", "show", "label", "labels", "reindex", "semantic-status"
     )
     for command in dict.fromkeys(all_cmds):
         parser = subcommands.add_parser(command)
         parser.add_argument("--root", type=Path, default=default_root)
-        if command == "kge_recall":
+        if command in ("recall", "kge_recall"):
             parser.add_argument("prompt")
             parser.add_argument("--max-tokens", type=int, default=recall.DEFAULT_BUDGET)
             parser.add_argument("--label", dest="labels", action="append", help="Filter by label (repeatable or comma-separated)")
@@ -1244,6 +1252,8 @@ def yaml_main(default_root=None):
     options = vars(commands.parse_args())
     root = options.pop("root")
     command = options.pop("command")
+    if command == "recall":
+        command = "kge_recall"
     try:
         client = tools.for_root(root.resolve() if root is not None else _default_root())
         if command in ("kge_recall", "save", "kge_save", "kge_compress_session", "hook-yaml"):

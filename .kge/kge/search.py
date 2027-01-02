@@ -1605,6 +1605,53 @@ def session_timeline(
     }
 
 
+def project_memory_history(cx, root, keyword, *, store=None, limit=25, offset=0):
+    """Only inherit YAML revisions for a currently visible, unshadowed primary note."""
+    from contextlib import closing
+    from . import project_sessions
+
+    local = memory_history(cx, keyword, store=store, limit=limit, offset=offset)
+    if (local["total"] or store == "sqlite" or not project_sessions.enabled()
+            or not (Path(root) / ".git").is_file()):
+        return local
+    try:
+        from . import tools
+
+        client = tools.for_root(root)
+        if not client.shared:
+            return local
+        node = client.kge_get(keyword)
+        if not node or node.get("source") != "primary":
+            return local
+        path = client.shared.directory / "memory.sqlite"
+        if not path.is_file():
+            return local
+        with closing(project_sessions._connect(path)) as primary:
+            primary.row_factory = sqlite3.Row
+            primary.execute("BEGIN")
+            # Never expose a private revision through a later public edit or its previous value.
+            if primary.execute("""
+                SELECT 1 FROM memory_revisions, json_each(new_json, '$.labels') AS label
+                WHERE store='yaml' AND keyword=? AND label.value IN ('private','worktree-only') LIMIT 1
+            """, (node["keyword"],)).fetchone():
+                return local
+            result = memory_history(primary, node["keyword"], store="yaml", limit=limit, offset=offset)
+        for rev in result["revisions"]:
+            for field in ("previous", "new"):
+                value = rev[field]
+                if isinstance(value, dict):
+                    if project_sessions.PRIVATE.intersection(value.get("labels", ())):
+                        return local
+                    rev[field] = {k: value[k] for k in ("ok", "fail", "where", "score", "labels") if k in value}
+                elif value is not None:
+                    return local
+            for field in ("session_id", "event_id"):
+                rev.pop(field)
+        return dict(result, source="primary")
+    except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error):
+        return local
+
+
 def memory_history(cx, keyword, *, store=None, limit=25, offset=0):
     """Return revision history for a keyword (newest first) with parsed JSON dicts."""
     if not isinstance(keyword, str) or not keyword.strip():
