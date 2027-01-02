@@ -421,10 +421,14 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(old["next_action"], "Check exchange rates")
         self.assertEqual(old["agent"], "cli")
         self.assertEqual(old["verify_decisions"], ["billing"])
-        self.assertEqual(old["decisions"]["billing"]["ok"], "Use cents")
+        self.assertNotIn("decisions", old)
+        full = json.loads(self.cli("project-sessions", "--query", "billing", "--full").stdout)
+        self.assertEqual(next(r for r in full["sessions"] if r["ref"] == old["ref"])["decisions"]["billing"]["ok"],
+                         "Use cents")
         handoff = json.loads(self.cli("resume", "--handoff").stdout)
         self.assertEqual(handoff["status"], "project_history")
         self.assertIn("exchange rates", handoff["handoff_yaml"])
+        self.assertIn("Verify conversion", handoff["handoff_yaml"])
         recalled = self.cli("kge_recall", "continue conversion", cwd=second).stdout
         self.assertIn("Check exchange rates", recalled)
         self.assertIn(old["ref"], recalled)
@@ -652,3 +656,48 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(initialized["structuredContent"]["root"], str(first))
         self.assertTrue((first / ".kge/memory.yaml").exists())
         self.assertFalse((first / "CLAUDE.md").exists())
+
+    def test_antigravity_preserves_config_link_and_rejects_escape(self):
+        settings = self.directory / ".gemini"
+        config = settings / "antigravity/mcp_config.json"
+        real = settings / "config/mcp_config.json"
+        config.parent.mkdir(parents=True)
+        real.parent.mkdir()
+        original = b'{"mcpServers":{"existing":{"command":"keep"}}}'
+        real.write_bytes(original)
+        try:
+            config.symlink_to("../config/mcp_config.json")
+        except OSError:
+            self.skipTest("Symlinks unavailable")
+        args = ("setup", "antigravity", "--install", "--config", str(config))
+        result = json.loads(self.cli(*args).stdout)
+        self.assertTrue(config.is_symlink())
+        self.assertEqual(Path(result["backup"]).read_bytes(), original)
+        self.assertEqual(set(json.loads(real.read_bytes())["mcpServers"]), {"existing", "kge"})
+        self.assertFalse(json.loads(self.cli(*args).stdout)["changed"])
+        config.unlink()
+        target = self.directory / "outside.json"
+        target.write_bytes(original)
+        config.symlink_to(target)
+        self.assertNotEqual(self.cli(*args, check=False).returncode, 0)
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_compact_profile_and_recall_alias(self):
+        self.cli("save", "billing", "--ok", "Use cents")
+        self.assertEqual(self.cli("recall", "billing").stdout, self.cli("kge_recall", "billing").stdout)
+        full, = self.mcp(("tools/list", {}))
+        self.env["KGE_MCP_PROFILE"] = "compact"
+        hello, compact = self.mcp(("initialize", {}), ("tools/list", {}))
+        self.assertIn("kge_preflight", hello["instructions"])
+        self.assertLess(len(json.dumps(compact)), len(json.dumps(full)) / 2)
+        self.assertIn("kge_project_sessions", {tool["name"] for tool in compact["tools"]})
+        self.assertNotIn("kge_pin", {tool["name"] for tool in compact["tools"]})
+
+    def test_encoding_repair_backs_up_and_preserves_unicode(self):
+        self.cli("save", "encoding", "--ok", "café â†’ MÃ¼nchen ✓", "--fail", "Unknown �")
+        result = json.loads(self.cli("doctor", "--repair-encoding").stdout)
+        self.assertEqual(result["encoding_repair"]["fields_changed"], 1)
+        self.assertTrue(result["encoding_repair"]["backup"])
+        self.assertEqual(result["encoding_issues"], [{"file": "memory.yaml", "keyword": "encoding", "field": "fail"}])
+        self.assertIn("café → München ✓", self.cli("recall", "encoding").stdout)
+        self.assertEqual(json.loads(self.cli("history", "encoding").stdout)["total"], 2)

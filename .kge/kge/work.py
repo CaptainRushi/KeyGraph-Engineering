@@ -1048,16 +1048,26 @@ def resume(cx, root, task=None, *, session_id=None, timeout=1, revision=None,
 
 
 def resume_or_suggest(cx, root, task=None, *, history=None):
-    """Keep local checkpoint ownership. Offer read-only pointers only on untargeted misses."""
+    """Keep local checkpoint ownership. Offer read-only shared checkpoints on a local miss."""
     from . import project_sessions
 
     result = resume(cx, root, task)
-    if task is not None or result["status"] != "missing":
+    if result["status"] != "missing":
         return result
-    history = history or project_sessions.Index(root)
+    history = history or project_sessions.Index(root, cached=True)
+    task = db.slug_id(task) if task is not None else None
     try:
-        rows = history.query(limit=3, remote=True, prefer_open=True)["sessions"]
+        rows = history.query(limit=3, remote=True, prefer_open=True, task=task)["sessions"]
     except (ValueError, OSError, sqlite3.Error):
+        return result
+    if task is not None:
+        matches = [{"ref": row["ref"], "worktree": row["worktree"], "branch": row["branch"],
+                    "task": task, "goal": item["goal"], "next_step": item["next"],
+                    "revision": item["revision"], "progress": item["progress"], "blockers": item["blockers"]}
+                   for row in rows for item in row["open_tasks"] if item["task"] == task]
+        if matches:
+            return {"status": "project_history", "expand": "kge_project_sessions",
+                    **(matches[0] if len(matches) == 1 else {"suggestions": matches})}
         return result
     pending = [{"ref": row["ref"], "worktree": row["worktree"], "branch": row["branch"],
                 "task": item["task"], "next": item["next"]}

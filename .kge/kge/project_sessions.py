@@ -85,7 +85,7 @@ def _rows(root):
                                          WHERE status='open' ORDER BY updated DESC"""):
                     state = json.loads(row["state"])
                     tasks.setdefault(row["session_id"], []).append({
-                        "task": _clean(row["task"], 80), "revision": row["revision"],
+                        "task": _clean(row["task"], 96), "revision": row["revision"],
                         "goal": _clean(state.get("goal")), "next": _clean(state.get("next_step")),
                         "progress": [_clean(p, 120) for p in state.get("progress", [])[:3]],
                         "blockers": [_clean(p, 120) for p in state.get("blockers", [])[:3]],
@@ -212,7 +212,7 @@ def publish(root, *, deleted=None):
 
 
 class Index:
-    def __init__(self, root, *, git_only=False):
+    def __init__(self, root, *, git_only=False, cached=False):
         self.activity = {"enabled": False}
         root = Path(root).resolve()
         self.path = self.origin = None
@@ -224,6 +224,15 @@ class Index:
             if not dirs:
                 return
             self.path = dirs[1] / "kge" / "sessions.sqlite"
+            if cached:
+                self.activity = {"enabled": git_activity.enabled(), "cached": True,
+                                 "available": self.path.with_name("activity.sqlite").is_file()}
+                marker = dirs[0] / "kge-origin"
+                if marker.is_file():
+                    self.origin = _origin(dirs[0])
+                if self.path.is_file():
+                    return
+                # Backfill older notes once. Never run Git status/log on a read.
             listing = project.git_output(root, "worktree", "list", "--porcelain", "-z")
             candidates = []
             registered = 0
@@ -234,6 +243,8 @@ class Index:
                 registered += 1
                 try:
                     candidate = Path(fields[0][9:]).resolve()
+                    if cached and not (candidate / ".kge").is_dir():
+                        continue
                     peer = dirs if candidate == root else _git_dirs(candidate)
                     if not peer or peer[1] != dirs[1]:
                         self.skipped += 1
@@ -245,13 +256,39 @@ class Index:
                             self.origin = origin
                 except _ERRORS:
                     self.skipped += 1
-            if git_activity.enabled():
+            if not cached and git_activity.enabled():
                 self.activity = git_activity.collect(self.path.with_name("activity.sqlite"), candidates, registered)
         except _ERRORS:
             self.skipped += 1
             self.activity = {"enabled": False, "warning": "Project indexing unavailable"}
 
-    def query(self, query="", ref="", limit=10, offset=0, *, remote=False, prefer_open=False):
+    def listing(self, query="", ref="", limit=10, offset=0, full=False):
+        """Keep list responses small. An exact reference always expands the record."""
+        if type(full) is not bool:
+            raise ValueError("Expected a boolean full flag")
+        result = self.query(query, ref, limit, offset)
+        if full or ref:
+            return result
+        for key in ("sessions", "observations"):
+            rows = []
+            for item in result[key]:
+                fields = ("ref", "branch", "status", "agent", "session_id", "file_count")
+                row = {k: item[k] for k in fields if k in item}
+                if not row["branch"]:
+                    row["worktree"] = item["worktree"]
+                task = next(iter(item.get("open_tasks", ())), {})
+                if task:
+                    row["task"] = task["task"]
+                row["summary"] = (task.get("goal") or item["summary"])[:100]
+                if item["next_action"]:
+                    row["next_action"] = item["next_action"][:80]
+                if "verify_decisions" in item:
+                    row["verify_decisions"] = item["verify_decisions"]
+                rows.append(row)
+            result[key] = rows
+        return result
+
+    def query(self, query="", ref="", limit=10, offset=0, *, remote=False, prefer_open=False, task=None):
         if not isinstance(query, str) or not isinstance(ref, str) or type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Expected text query/ref and limit between 1 and 100")
         if type(offset) is not int or offset < 0:
@@ -267,6 +304,10 @@ class Index:
         if ref:
             conditions.append("ref=?")
             params.append(ref)
+        if task is not None:
+            conditions.append("""EXISTS (SELECT 1 FROM json_each(handoffs.data, '$.open_tasks')
+                               WHERE json_extract(value, '$.task')=?)""")
+            params.append(task)
         order = "updated DESC,ref"
         if prefer_open:
             order = "(json_array_length(data, '$.open_tasks') > 0) DESC," + order
@@ -280,7 +321,7 @@ class Index:
             match = " OR ".join('"' + word + '"' for word in tokens[:24])
             params.append(match)
             order = "rank," + order
-        if self.activity["enabled"] and (not ref or ref.startswith(("git:", "changes:"))):
+        if task is None and self.activity["enabled"] and (not ref or ref.startswith(("git:", "changes:"))):
             try:
                 result["observations"] = git_activity.query(self.path.with_name("activity.sqlite"),
                                                             match, ref, limit, offset)
@@ -328,16 +369,17 @@ def resume(root, max_tokens):
     if type(max_tokens) is not int or not 1 <= max_tokens <= work.MAX_HANDOFF_TOKENS:
         raise ValueError("Invalid handoff token budget")
     try:
-        result = Index(Path(root).resolve()).query(limit=1, remote=True, prefer_open=True)
+        result = Index(root, cached=True).query(limit=1, remote=True, prefer_open=True)
         recent = result["sessions"] or [r for r in result["observations"] if r["status"] != "historical"]
     except _ERRORS:
         return {"status": "none", "candidates": [], "warning": "Project handoffs unavailable"}
     if not recent:
         return {"status": "none", "candidates": []}
     row = recent[0]
+    checkpoint = next(iter(row.get("open_tasks", ())), {})
     pointer = "kge_project_sessions ref=" + row["ref"]
     payload = {"source": row["source"], "status": row["status"], "branch": row["branch"] or row["worktree"],
-               "goal": row["summary"], "next_action": row["next_action"], "expand": pointer,
+               "goal": checkpoint.get("goal") or row["summary"], "next_action": row["next_action"], "expand": pointer,
                "warning": "Historical handoff. Recheck files and tests in this worktree."}
     text, truncated, _ = work._fit_handoff_yaml(payload, max_tokens, pointer)
     return {"status": "project_history", "ref": row["ref"], "handoff_yaml": text, "truncated": truncated}

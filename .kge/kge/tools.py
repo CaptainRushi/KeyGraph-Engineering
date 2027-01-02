@@ -167,7 +167,7 @@ class Tools:
 
     @cached_property
     def project_sessions(self):
-        return project_sessions.Index(self.root)
+        return project_sessions.Index(self.root, cached=True)
 
     def _read_source(self, source):
         if isinstance(source, Path):

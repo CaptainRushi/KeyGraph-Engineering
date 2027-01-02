@@ -9,7 +9,7 @@ DIRECTIONS = {"callers": ("dst", "src"), "callees": ("src", "dst"),
 MAX_WALK_ROWS = 5000
 
 
-def query(cx, scope, symbol, kind="callers", depth=1, limit=25):
+def query(cx, scope, symbol, kind="callers", depth=1, limit=25, *, root=None):
     if not isinstance(symbol, str) or not symbol.strip() or len(symbol) > 512:
         raise ValueError("Expected a symbol, file::symbol, or hint ID")
     if not isinstance(kind, str) or kind not in DIRECTIONS:
@@ -19,9 +19,26 @@ def query(cx, scope, symbol, kind="callers", depth=1, limit=25):
 
     cx.execute("SAVEPOINT graphify_lookup")
     try:
-        return _query(cx, scope, symbol.strip(), kind, depth, limit)
+        result = _query(cx, scope, symbol.strip(), kind, depth, limit)
     finally:
         cx.execute("RELEASE graphify_lookup")
+    if root and kind in ("callers", "impact") and result["status"] == "ok":
+        from .source_hints import registrations
+
+        node = result["symbol"]
+        if db.file_part(node["where_ref"]).endswith((".ts", ".tsx", ".js", ".jsx", ".mjs")):
+            for path, line in registrations(root, node["label"]):
+                if path in result["files"]:
+                    continue
+                if len(result["related"]) >= limit:
+                    result["truncated"] = True
+                    break
+                site = f"{path}:{line}"
+                result["files"].append(path)
+                result["related"].append({"label": "serve", "where_ref": site, "call_site": site,
+                                          "depth": 1, "via": node["slug"], "relation": "registration",
+                                          "confidence": "inferred", "confidence_score": None, "also_seen": []})
+    return result
 
 
 def _query(cx, scope, symbol, kind, depth, limit):

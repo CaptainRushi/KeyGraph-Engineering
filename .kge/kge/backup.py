@@ -1324,6 +1324,44 @@ def _audit_permissions(kge_dir, backups_dir):
     return {"supported": True, "issues": issues}
 
 
+# Only reverse recognizable, lossless Windows-1252 / Latin-1 misdecodings.
+_CONTINUATION = r"[\x80-\xbf€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ]"
+_MOJIBAKE = re.compile(r"[ÃÂ]" + _CONTINUATION + "|â" + _CONTINUATION + "{2}")
+
+
+def _decode_fragment(match):
+    for encoding in ("cp1252", "latin1"):
+        try:
+            return match[0].encode(encoding).decode("utf-8")
+        except UnicodeError:
+            continue
+    return match[0]
+
+
+def repair_encoding(root):
+    """Back up first, then repair only note text through the normal locked store."""
+    from . import project_sessions, tools
+
+    client = tools.for_root(root)
+    snapshot = create_backup(root, reason="encoding-repair", prune=False)
+    revisions = []
+    changed = 0
+    with client.store.edit(changes_out=revisions) as pair:
+        for data in pair:
+            for node in data["keywords"].values():
+                for note in (node, *node.get("history", ())):
+                    for field in ("ok", "fail"):
+                        text = note.get(field, "")
+                        fixed = _MOJIBAKE.sub(_decode_fragment, text)
+                        if fixed != text:
+                            note[field] = fixed
+                            changed += 1
+    if changed:
+        client._record_revisions(revisions, default_reason="encoding-repair")
+        project_sessions.publish(root)
+    return {"backup": snapshot["snapshot_id"], "fields_changed": changed}
+
+
 def _pending_legacy_summary(root, cx=None):
     kge_dir = _kge_dir(root)
     sqlite_path = kge_dir / SQLITE_NAME
@@ -1353,7 +1391,7 @@ def _pending_legacy_summary(root, cx=None):
                 yaml_sessions.update(data["sessions"])
                 for key, node in data["keywords"].items():
                     for field in ("ok", "fail"):
-                        if re.search(r"â[†€]|Ã[\x80-\xbf]|Â[\x80-\xbf]|\ufffd", node.get(field, "")):
+                        if _MOJIBAKE.search(node.get(field, "")) or "\ufffd" in node.get(field, ""):
                             suspect.append({"file": name, "keyword": key, "field": field})
             yaml_pending = bool(yaml_keys or yaml_sessions)
         except (ImportError, OSError, ValueError):

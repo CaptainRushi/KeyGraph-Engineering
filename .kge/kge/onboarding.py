@@ -122,7 +122,7 @@ def startup_instructions(root):
 
 
 def initialize(root, *, index=False, only_missing=False, install_rules=False, agents=None,
-               client=None, targets=(), dependencies=()):
+               client=None, targets=(), dependencies=(), cached=False):
     """Initialize this worktree's stores, preserving hand-edited YAML and existing data."""
     from . import backup
 
@@ -177,18 +177,23 @@ def initialize(root, *, index=False, only_missing=False, install_rules=False, ag
         result["agent_rules"] = installed
     with closing(db.connect(root)) as cx:
         if index:
-            primary = project.primary_worktree(root)
+            if client is None:
+                primary = project.primary_worktree(root)
+            else:
+                primary = client.shared.root if client.shared else None
             result["shared_memory_root"] = str(primary) if primary else None
             result.update(_index_project(cx, root))
             from . import preflight, project_sessions
             result["checkout"] = preflight.drift(root, targets)
             result["readiness"] = preflight.readiness(root, dependencies)
             result["instructions"] = AGENT_INSTRUCTIONS
-            history = project_sessions.Index(root)
+            history = project_sessions.Index(root, cached=cached)
             if client is not None:
                 client.project_sessions = history
-            recent = history.query(limit=2, prefer_open=True)
             result["git_activity"] = {key: value for key, value in history.activity.items() if key != "worktrees"}
+            if cached:
+                return result  # Preflight queries the relevant topic and open work separately.
+            recent = history.query(limit=2, prefer_open=True)
             result["git_activity"]["recent"] = [{k: item[k] for k in (
                 "source", "ref", "worktree", "branch", "status", "summary", "next_action"
             )} for item in recent["observations"]]
@@ -275,10 +280,24 @@ def configuration(client, root, source_root, shell):
 
 def install_antigravity(server, config=None):
     """Merge one server atomically, preserving the original bytes in a private backup."""
+    from .project_sessions import _linked
+
     path = config or Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
-    path = path.expanduser().absolute()
-    if any(p.is_symlink() or (p.exists() and getattr(p.stat(follow_symlinks=False), "st_file_attributes", 0)
-                              & stat.FILE_ATTRIBUTE_REPARSE_POINT) for p in (path, *path.parents)):
+    requested = path = path.expanduser().absolute()
+    if any(_linked(parent) for parent in path.parents):
+        raise ValueError("Refusing linked Antigravity configuration directory")
+    if path.is_symlink():
+        # Antigravity links its settings to ../config/mcp_config.json on Windows.
+        allowed = {path.parent}
+        if path.parent.name == "antigravity":
+            allowed.add(path.parent.parent / "config")
+        try:
+            path = path.resolve(strict=True)
+        except (RuntimeError, OSError) as error:
+            raise ValueError("Broken Antigravity configuration link") from error
+        if path.parent not in allowed or path.suffix.lower() != ".json":
+            raise ValueError("Refusing Antigravity link outside its configuration directories")
+    if _linked(path) or any(_linked(parent) for parent in path.parents):
         raise ValueError("Refusing linked Antigravity configuration")
     if path.exists() and not path.is_file():
         raise ValueError("Expected a regular Antigravity configuration file")
@@ -308,7 +327,8 @@ def install_antigravity(server, config=None):
         tmp.flush()
         os.fsync(tmp.fileno())
     try:
-        if path.is_symlink() or (path.read_bytes() if path.exists() else None) != original:
+        if (_linked(path) or requested.resolve() != path or
+                (path.read_bytes() if path.exists() else None) != original):
             raise ValueError("Antigravity configuration changed during setup. Retry setup.")
         os.replace(tmp.name, path)
     finally:
