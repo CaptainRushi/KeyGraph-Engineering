@@ -45,15 +45,15 @@ Install the package once and connect it to each Git project where you want memor
 Download the wheel from [GitHub Releases](https://github.com/CaptainRushi/KeyGraph-Engineering/releases). From the directory containing the wheel, install it in its own environment with [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/).
 
 ```sh
-pipx install ./keyword_engineering-2.3.7-py3-none-any.whl
+pipx install ./keyword_engineering-2.3.8-py3-none-any.whl
 # Or use uv
-uv tool install ./keyword_engineering-2.3.7-py3-none-any.whl
+uv tool install ./keyword_engineering-2.3.8-py3-none-any.whl
 ```
 
-To upgrade an existing `uv` installation directly from the v2.3.7 release, run
+To upgrade an existing `uv` installation directly from the v2.3.8 release, run
 
 ```sh
-uv tool install --force https://github.com/CaptainRushi/KeyGraph-Engineering/releases/download/v2.3.7/keyword_engineering-2.3.7-py3-none-any.whl
+uv tool install --force https://github.com/CaptainRushi/KeyGraph-Engineering/releases/download/v2.3.8/keyword_engineering-2.3.8-py3-none-any.whl
 kge --version
 ```
 
@@ -68,7 +68,7 @@ If a Linux non-login shell cannot find KGE after a `uv tool install`, run `expor
 Pull the public KGE image from GitHub Container Registry. Anyone can pull it without signing in.
 
 ```sh
-docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.7
+docker pull ghcr.io/captainrushi/keygraph-engineering:2.3.8
 ```
 
 From the root of a Git project, run `kge doctor` using the container. The bind mount keeps KGE memory in your project directory.
@@ -76,7 +76,7 @@ From the root of a Git project, run `kge doctor` using the container. The bind m
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,source=$PWD,target=/work" \
-  ghcr.io/captainrushi/keygraph-engineering:2.3.7 doctor
+  ghcr.io/captainrushi/keygraph-engineering:2.3.8 doctor
 ```
 
 ### Ask your agent to use KGE
@@ -106,7 +106,7 @@ In the checkout you plan to edit, run one command to initialize memory and colle
 kge preflight "Add the user dashboard" --file app/app/page.tsx --dependency recharts --symbol getAuthUserId
 ```
 
-For MCP, call `kge_preflight` with the absolute `worktree` and a short `prompt`. Optional arguments are `files`, `dependencies` and `symbol`. You can supply up to 12 target paths and 12 proposed package names. Use the active checkout even when the server was launched from a different worktree. Verify the returned `root` before saving.
+For MCP, call `kge_preflight` with a short `prompt` and the absolute checkout path in either `worktree` or `root`. Supply exactly one path. Optional arguments are `files`, `dependencies` and `symbol`. You can supply up to 12 target paths and 12 proposed package names. Use the active checkout even when the server was launched from a different worktree. Verify the returned `root` before saving.
 
 - **Branch and target changes.** Both initialization and preflight report the current branch and commit and compare them with a cached remote ref. KGE tries the default branch of `origin`, then `origin/main`, `origin/master` and the configured remote upstream. KGE does not fetch, checkout, merge or install anything. Review the ref and its freshness. Missing or incomplete history may prevent a comparison. Preflight distinguishes incoming changes since the common ancestor from uncommitted edits to the named targets. A null list indicates an unavailable check.
 - **Setup.** For a project with a root `package.json`, KGE checks for `node_modules` and `.env.local` by name and reports proposed packages absent from the manifest. It never opens environment files. These checks cannot establish whether a particular file is required or the project builds.
@@ -214,7 +214,7 @@ Open a terminal in the Git project the agent will work on. Run `kge doctor` to c
 
 Run `kge setup antigravity --install` from the main checkout, then restart Antigravity. This installs or replaces the `mcpServers.kge` entry in `~/.gemini/antigravity/mcp_config.json`. KGE preserves other entries, backs up existing settings before a change and rejects malformed JSON. Use `--config PATH` for a custom settings file. Omit `--install` to print the MCP snippet.
 
-Generated MCP configurations use `--auto-worktree` to follow the launch directory within the configured Git project. If the editor starts it outside Git, it defaults to the configured checkout. Before a session write, `kge_preflight`, `kge_recall` and `kge_init` can select a registered worktree of that project by absolute path. Verify the returned root and reconnect when switching worktrees. Registration enables MCP tool calls. After initialization, Git observations refresh while MCP is connected. Decision handoffs depend on the agent saving facts or checkpoints. KGE has no access to unsaved editor chats.
+Generated MCP configurations use `--auto-worktree` to follow the launch directory within the configured Git project. If the editor starts it outside Git, it defaults to the configured checkout. Before a session write, `kge_preflight` can select another registered worktree of that project even with a legacy fixed `--root` configuration. With `--auto-worktree`, `kge_recall` and `kge_init` also support selection. A successful selection applies to subsequent calls on the connection. Verify the returned root and reconnect when switching worktrees. Registration enables MCP tool calls. After initialization, Git observations refresh while MCP is connected. Decision handoffs depend on the agent saving facts or checkpoints. KGE has no access to unsaved editor chats.
 
 Run `kge doctor` to inspect `encoding_issues`. Suspected UTF-8 corruption is reported by file, keyword and field. Review and re-save affected facts to correct them. The diagnostic preserves existing notes.
 
@@ -426,7 +426,7 @@ The following MCP tools support session handoffs and local history.
 | `kge_session_expand` | Expand a `session_id` or `event_id` with pagination and token cap | `target_id` |
 | `kge_session_timeline` | Chronological event stream merging events, checkpoint revisions, and verifications | *(none)* |
 | `kge_memory_history` | Newest-first revision audit trail for a keyword (`sqlite` or `yaml`) | `keyword` |
-| `kge_memory_health` | Read-only SQLite, WAL, FTS/count, permission, backup, and `.gitignore` diagnostics | *(none)* |
+| `kge_memory_health` | Running KGE `version`, checkout `root`, database `schema_version`, integrity, permissions and backups | *(none)* |
 
 When switching between **Codex**, **Claude Code**, **Gemini CLI**, and **Antigravity**, pass the compact handoff YAML generated by `kge_session_resume` / `kge resume --handoff`. It stays within **280 tokens**, uses pure-stdlib safe YAML emission, revalidates file anchors and test receipts against the current worktree, and includes an `expand` pointer for deeper inspection:
 

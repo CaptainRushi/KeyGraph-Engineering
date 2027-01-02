@@ -9,8 +9,9 @@ import sqlite3
 import time
 
 try:
-    from . import packer
+    from . import __version__, packer
 except ImportError:  # pragma: no cover - standalone import fallback
+    __version__ = None
     packer = None
 
 
@@ -1827,6 +1828,7 @@ def memory_health(cx, root):
 
     return {
         "healthy": qc_ok and schema_version >= 7,
+        "version": __version__,
         "schema_version": schema_version,
         "journal_mode": journal_mode,
         "quick_check": {"ok": qc_ok, "messages": qc_messages},
