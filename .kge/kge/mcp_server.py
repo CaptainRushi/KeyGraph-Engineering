@@ -38,10 +38,10 @@ RESOURCES = [
     }
 ]
 TOOLS = {
-    "kge_preflight": ("Start a task in the absolute active Git worktree. Initialize KGE and return checkout drift, "
+    "kge_preflight": ("Supply the absolute Git checkout as worktree or root. Initialize KGE and return checkout drift, "
                       "incoming target changes, setup, project guidance, recall, open work and optional symbol impact.",
-                      {"worktree": TEXT, "prompt": TEXT, "files": STR_LIST, "dependencies": STR_LIST,
-                       "symbol": TEXT}, ("worktree", "prompt")),
+                      {"worktree": TEXT, "root": TEXT, "prompt": TEXT, "files": STR_LIST,
+                       "dependencies": STR_LIST, "symbol": TEXT}, ("prompt",)),
     "kge_init": ('Use KGE for this project. Prepare local YAML, SQLite, backups and Git exclusions, '
                  'sync recent Git history and import an existing Graphify export if needed. '
                  'Set install_rules only on request to write project agent instructions.',
@@ -146,7 +146,7 @@ TOOLS = {
                            {"keyword": TEXT, "store": {"enum": list(db.MEMORY_REVISION_STORES)},
                             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
                             "offset": {"type": "integer", "minimum": 0}}, ("keyword",)),
-    "kge_memory_health": ("Run read-only diagnostics on SQLite integrity, history counts, backups, and permissions.",
+    "kge_memory_health": ("Report the running KGE version, checkout root, SQLite schema, integrity, history counts and backups.",
                           {}, ()),
 }
 
@@ -173,6 +173,15 @@ def budgeted(nodes, limit, recalled):
     return {"memory": "\n".join(lines)} if lines else {}
 
 
+def _preflight_root(args):
+    if ("root" in args) == ("worktree" in args):
+        raise ValueError("Pass exactly one absolute worktree or root for preflight")
+    value = args.get("worktree", args.get("root"))
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise ValueError("Expected an absolute Git worktree path")
+    return Path(value).resolve()
+
+
 def call_tool(cx, root, name, args):
     if name not in TOOLS:
         raise ValueError("Unknown tool")
@@ -185,15 +194,17 @@ def call_tool(cx, root, name, args):
     if name == "kge_project_sessions":
         from . import project_sessions
         return project_sessions.Index(Path(root).resolve()).query(**args)
-    if name in ("kge_init", "kge_preflight", "kge_recall"):
+    if name == "kge_preflight":
+        from . import preflight
+        if _preflight_root(args) != Path(root).resolve():
+            raise ValueError("Select a registered checkout of this project. Reconnect after a session write.")
+        return preflight.run(root, **{k: v for k, v in args.items() if k not in ("worktree", "root")})
+    if name in ("kge_init", "kge_recall"):
         if "worktree" in args:
             selected = Path(args["worktree"])
             if not selected.is_absolute() or selected.resolve() != Path(root).resolve():
                 raise ValueError("Worktree mismatch. Use the absolute registered root with --auto-worktree "
                                  "and reconnect after a session write.")
-        if name == "kge_preflight":
-            from . import preflight
-            return preflight.run(root, **{k: v for k, v in args.items() if k != "worktree"})
         if name == "kge_init":
             result = onboarding.initialize(root, index=True, install_rules=args.get("install_rules", False))
             return {**result, "session_id": MCP_SESSION_ID}
@@ -580,6 +591,33 @@ def _watch(root):
     return stop
 
 
+def _request_root(root, request, auto, wrote_session):
+    """An explicit preflight may select a sibling even with an older fixed-root config."""
+    from . import project_sessions
+
+    if wrote_session or not isinstance(request, dict) or request.get("method") != "tools/call":
+        return root
+    params = request.get("params")
+    if not isinstance(params, dict) or not isinstance(params.get("arguments"), dict):
+        return root
+    name, args = params.get("name"), params["arguments"]
+    if name == "kge_preflight":
+        try:
+            candidate = _preflight_root(args)
+        except ValueError:
+            return root  # Normal tool validation reports the input error.
+    elif auto and name in ("kge_init", "kge_recall"):
+        selected = args.get("worktree")
+        if not isinstance(selected, str) or not Path(selected).is_absolute():
+            return root
+        candidate = Path(selected).resolve()
+    else:
+        return root
+    if candidate != root and project_sessions.same_project(root, candidate):
+        return candidate
+    return root
+
+
 def main():
     if sys.platform == "win32":
         sys.stdin.reconfigure(encoding="utf-8")
@@ -617,16 +655,8 @@ def main():
             response = rpc_error(None, -32700, "Parse error")
         else:
             try:
-                target = root
+                target = _request_root(root, request, auto, wrote_session)
                 params = request.get("params") if isinstance(request, dict) else None
-                if (auto and isinstance(params, dict) and request.get("method") == "tools/call"
-                        and params.get("name") in ("kge_init", "kge_preflight", "kge_recall")
-                        and isinstance(params.get("arguments"), dict)):
-                    selected = params["arguments"].get("worktree")
-                    if isinstance(selected, str) and Path(selected).is_absolute() and not wrote_session:
-                        candidate = Path(selected).resolve()
-                        if candidate != root and project_sessions.same_project(root, candidate):
-                            target = candidate
                 response = dispatch(None, target, request)
                 if response and response.get("result", {}).get("structuredContent"):
                     if watcher and root != target:

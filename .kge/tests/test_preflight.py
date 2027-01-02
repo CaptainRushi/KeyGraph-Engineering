@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE))
-from kge import mcp_server, preflight
+from kge import __version__, mcp_server, preflight
 
 
 class PreflightTests(unittest.TestCase):
@@ -48,11 +48,12 @@ class PreflightTests(unittest.TestCase):
                            text=True, input=payload, capture_output=True, timeout=15, check=True, env=self.env)
         return json.loads(r.stdout)
 
-    def rpc(self, calls):
+    def rpc(self, calls, *, auto=True):
         data = "".join(json.dumps({"id": i, "jsonrpc": "2.0", "method": "tools/call",
                                    "params": {"name": name, "arguments": args}}) + "\n"
                        for i, (name, args) in enumerate(calls))
-        r = subprocess.run([sys.executable, "-m", "kge.mcp_server", "--auto-worktree", "--root", str(self.root)],
+        flags = ["--auto-worktree"] if auto else []
+        r = subprocess.run([sys.executable, "-m", "kge.mcp_server", *flags, "--root", str(self.root)],
                            cwd=self.root, text=True, input=data, capture_output=True, timeout=15,
                            check=True, env=self.env)
         return [json.loads(line)["result"] for line in r.stdout.splitlines()]
@@ -111,6 +112,32 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("units", (self.linked / ".kge/memory.yaml").read_text())
         with patch.dict(os.environ, {"KGE_SHARED_MEMORY": "0"}):
             self.assertEqual(mcp_server.call_tool(None, self.linked, "kge_work_resume", {}), {"status": "missing"})
+
+    def test_legacy_root_preflight_and_running_version(self):
+        other = self.root.parent / "foreign"
+        other.mkdir()
+        self.git("init", "-q", cwd=other)
+        def call(**args):
+            return "kge_preflight", {"prompt": "Dashboard", **args}
+
+        results = self.rpc([
+            call(), call(root="."), call(root=str(other)),
+            call(root=str(self.root), worktree=str(self.linked)),
+            call(root=str(self.linked)), ("kge_memory_health", {}),
+            call(worktree=str(self.root)), ("kge_save", {"keyword": "test", "ok": "Use cents"}),
+            call(root=str(self.linked)), ("kge_memory_health", {}),
+        ], auto=False)
+        self.assertTrue(all(row["isError"] for row in results[:4]))
+        self.assertFalse((other / ".kge").exists())
+        self.assertEqual(results[4]["structuredContent"]["root"], str(self.linked))
+        health = results[5]["structuredContent"]
+        self.assertEqual(health["version"], __version__)
+        self.assertIsInstance(health["schema_version"], int)
+        self.assertEqual(health["root"], str(self.linked))
+        self.assertEqual(self.cli("health")["version"], __version__)
+        self.assertEqual(results[6]["structuredContent"]["root"], str(self.root))
+        self.assertTrue(results[8]["isError"])
+        self.assertEqual(results[9]["structuredContent"]["root"], str(self.root))
 
     def test_work_resume_with_open_stdin_and_explicit_json(self):
         self.cli("work-save", "invoice", payload=json.dumps({"goal": "Use cents", "next_step": "Check invoice"}))
