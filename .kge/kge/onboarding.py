@@ -114,6 +114,8 @@ def startup_instructions(root):
             primary = project.primary_worktree(root)
             if primary and (primary / ".kge").is_dir():
                 state = "The primary checkout has .kge/ memory. Use kge_init in this new worktree."
+            elif project.sibling_worktrees(root, require_kge=True):
+                state = "Another worktree has .kge/ memory. Use kge_init in this new worktree."
             else:
                 state = "The server checkout has no .kge/ directory."
     except (OSError, ValueError, RuntimeError):
@@ -122,16 +124,24 @@ def startup_instructions(root):
 
 
 def initialize(root, *, index=False, only_missing=False, install_rules=False, agents=None,
-               client=None, targets=(), dependencies=(), cached=False):
-    """Initialize this worktree's stores, preserving hand-edited YAML and existing data."""
-    from . import backup
+               client=None, targets=(), dependencies=(), cached=False,
+               seed_from="auto", allow_seed_path=False):
+    """Initialize this worktree's stores, preserving hand-edited YAML and existing data.
+
+    On a brand new store (neither memory.yaml nor archive.yaml present), or when
+    an explicit seed_from mode/folder is requested, non-private notes are merged
+    atomically from the primary checkout, previous linked worktrees, and
+    non-deleted session decisions.
+    """
+    from . import backup, worktree_memory
 
     if type(install_rules) is not bool:
         raise ValueError("Expected install_rules to be a boolean")
+    seed_mode = worktree_memory.validate_seed_mode(seed_from, allow_path=allow_seed_path)
     root = Path(root).resolve()
     directory = root / ".kge"
     complete = _storage_complete(directory)
-    if only_missing and complete:
+    if only_missing and complete and seed_mode == "auto":
         return
     try:
         from . import yaml_store
@@ -155,14 +165,57 @@ def initialize(root, *, index=False, only_missing=False, install_rules=False, ag
 
     directory.mkdir(mode=0o700, exist_ok=True)
     store = yaml_store.Store(directory, root=root)
+    seed_report = None
     with yaml_store._locked(directory / "memory.lock"):
         # Validate both snapshots before creating either. An empty edit would
         # rebalance old notes, and would leave a brand new store unwritten.
-        store.load()
-        store.load(archive=True)
-        for path in (store.path, store.archive_path):
-            if not path.exists():
-                yaml_store._replace(path, yaml_store.empty_memory())
+        fresh_store = not store.path.exists() and not store.archive_path.exists()
+        hot = store.load()
+        cold = store.load(archive=True)
+        hot_to_write = None
+        cold_to_write = None
+        should_seed = seed_mode != "none" and (fresh_store if seed_mode == "auto" else True)
+        if should_seed:
+            if project.shared_enabled():
+                sources = worktree_memory.collect_sources(
+                    root, seed_mode, allow_path=allow_seed_path, include_history=True
+                )
+                merged_hot, merged_cold, stats = worktree_memory.merge_into(hot, cold, sources, for_seed=True)
+                changed = bool(stats["keywords_added"] or stats["archived_added"] or stats["aliases_added"])
+                if changed:
+                    worktree_memory.rebalance_pair(merged_hot, merged_cold)
+                    yaml_store._validate_memory(merged_hot, store.path.name)
+                    yaml_store._validate_memory(merged_cold, store.archive_path.name)
+                    encoded_hot = yaml_store._serialize(merged_hot)
+                    encoded_cold = yaml_store._serialize(merged_cold)
+                    if len(encoded_hot) > yaml_store.MAX_YAML_BYTES or len(encoded_cold) > yaml_store.MAX_YAML_BYTES:
+                        if seed_mode != "auto":
+                            raise ValueError("Seeded KGE memory exceeds the YAML size limit")
+                        seed_report = {
+                            "mode": seed_mode, "status": "skipped_size_limit",
+                            "sources": [], "keywords_added": 0, "archived_added": 0, "aliases_added": 0,
+                        }
+                    else:
+                        hot_to_write = (merged_hot, encoded_hot)
+                        cold_to_write = (merged_cold, encoded_cold)
+                        seed_report = {"mode": seed_mode, "status": "seeded", **stats}
+                else:
+                    seed_report = {"mode": seed_mode, "status": "empty", **stats}
+            elif seed_mode != "auto" and seed_mode not in worktree_memory.SEED_MODES:
+                raise ValueError("Enable KGE_SHARED_MEMORY to seed from another folder")
+            else:
+                seed_report = {
+                    "mode": seed_mode, "status": "disabled",
+                    "sources": [], "keywords_added": 0, "archived_added": 0, "aliases_added": 0,
+                }
+        if cold_to_write is not None:
+            yaml_store._replace(store.archive_path, cold_to_write[0], encoded=cold_to_write[1])
+        elif not store.archive_path.exists():
+            yaml_store._replace(store.archive_path, yaml_store.empty_memory())
+        if hot_to_write is not None:
+            yaml_store._replace(store.path, hot_to_write[0], encoded=hot_to_write[1])
+        elif not store.path.exists():
+            yaml_store._replace(store.path, yaml_store.empty_memory())
         config = directory / "config.json"
         if not config.exists():
             yaml_store._replace(config, {})
@@ -173,6 +226,8 @@ def initialize(root, *, index=False, only_missing=False, install_rules=False, ag
         "status": "ready", "root": str(root),
         "files": [f".kge/{name}" for name in PROJECT_FILES], "backup_directory": ".kge/backups",
     }
+    if seed_report is not None:
+        result["seeded"] = seed_report
     if install_rules:
         result["agent_rules"] = installed
     with closing(db.connect(root)) as cx:

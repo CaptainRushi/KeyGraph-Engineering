@@ -150,7 +150,24 @@ KGE maintains one section between `<!-- kge:begin -->` and `<!-- kge:end -->`. K
 
 ### Shared project notes in linked worktrees
 
-KGE detects registered Git worktrees, including those created by Antigravity. Point the client at the worktree where the agent is editing. Check `root` and `shared_memory_root` in the initialization result. A linked worktree can read active and archived keywords, labels and aliases from the primary checkout. Local names take precedence. KGE checks the file anchors against the files the agent is editing. Inherited notes appear with `source: primary` in lookup and recall. On a local miss, `kge history KEY` and `kge_memory_history` can read primary YAML revisions for a visible note. Private notes, notes with private revisions, and SQLite pins stay local.
+KGE detects registered Git worktrees, including those created by Antigravity and linked worktrees of bare repositories. Point the client at the worktree where the agent is editing. Check `root`, `shared_memory_root`, and `seeded` in the initialization result.
+
+When initializing a fresh worktree (`kge init`, `kge preflight`, `kge_init`, `kge_preflight`, or first-use fallback), KGE automatically seeds `.kge/memory.yaml` and `.kge/archive.yaml` with non-private keywords, labels, links, and aliases from:
+- the primary checkout (main branch folder),
+- all accessible previous linked worktrees sharing the same Git common directory, and
+- non-deleted decisions from `kge/sessions.sqlite` when a previous worktree has already been removed.
+
+Local names always take precedence. When the same keyword exists in multiple worktrees, KGE prefers original authored notes over unedited seeded copies or history fallbacks, then the newer session timestamp, then the primary checkout. Subsequent notes saved in any sibling worktree remain visible immediately through live read-only overlay.
+
+```sh
+kge init --from main                 # Seed missing notes from the primary checkout only
+kge init --from worktrees            # Seed from linked sibling worktrees and session history
+kge init --from all                  # Merge missing notes from primary and all sibling worktrees
+kge init --from none                 # Create an empty local store without auto-seeding
+kge init --from /path/to/main/.kge   # Seed missing notes from an explicit folder (CLI only)
+```
+
+MCP callers can pass `seed_from` (`auto`, `all`, `primary`, `main`, `worktrees`, or `none`) to `kge_init` or `kge_preflight`. KGE checks file anchors against the files the agent is editing. Inherited notes appear with `source: primary`, `source: worktree`, or `source: history` in lookup and recall; local edits clear the inherited markers. On a local miss, `kge history KEY` and `kge_memory_history` can read primary YAML revisions for a visible note. Private notes, notes with private or `worktree-only` revisions, secrets, symlinked stores, and SQLite pins stay local. Set `KGE_SHARED_MEMORY=0` to disable both auto-seeding and live sibling overlay.
 
 ### Automatic Git memory in v2.3.6
 

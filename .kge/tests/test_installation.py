@@ -281,8 +281,11 @@ class InstallationTests(unittest.TestCase):
         before = primary.read_bytes()
         report = json.loads(self.cli("init", cwd=tree).stdout)
         self.assertEqual(Path(report["shared_memory_root"]), self.root)
+        self.assertEqual(report["seeded"]["status"], "seeded")
+        self.assertEqual(report["seeded"]["keywords_added"], 1)
         record = json.loads(self.cli("show", "invoice amounts", cwd=tree).stdout)
         self.assertEqual(record["source"], "primary")
+        self.assertEqual(record["seeded_from"], "primary")
         self.assertEqual(record["sessions"], {})
         self.assertFalse(record["stale"])
         (tree / "src" / "invoice.py").write_text("CENTS = 10\n", encoding="utf-8")
@@ -294,15 +297,19 @@ class InstallationTests(unittest.TestCase):
         for key in ("personal", "local stuff", "progress"):
             self.assertNotEqual(self.cli("show", key, cwd=tree, check=False).returncode, 0)
         self.assertEqual(json.loads(self.cli("work-resume", "main-task", cwd=tree).stdout)["status"], "missing")
-        self.assertEqual(json.loads((tree / ".kge" / "memory.yaml").read_text())["keywords"], {})
-        self.env["KGE_SHARED_MEMORY"] = "0"
-        self.assertNotEqual(self.cli("show", "rounding", cwd=tree, check=False).returncode, 0)
-        self.env.pop("KGE_SHARED_MEMORY")
+        seeded_yaml = json.loads((tree / ".kge" / "memory.yaml").read_text())["keywords"]
+        self.assertIn("rounding", seeded_yaml)
+        self.assertNotIn("personal", seeded_yaml)
+        self.assertNotIn("progress", seeded_yaml)
         self.cli("save", "rounding", "--ok", "Feature only", cwd=tree)
         self.assertEqual(json.loads(self.cli("show", "rounding", cwd=tree).stdout)["ok"], "Feature only")
+        self.assertNotIn("source", json.loads((tree / ".kge" / "memory.yaml").read_text())["keywords"]["rounding"])
         self.assertEqual(primary.read_bytes(), before)
         self.cli("save", "fresh", "--ok", "Later addition")
         self.assertIn("Later addition", self.cli("show", "fresh", cwd=tree).stdout)
+        self.env["KGE_SHARED_MEMORY"] = "0"
+        self.assertNotEqual(self.cli("show", "fresh", cwd=tree, check=False).returncode, 0)
+        self.env.pop("KGE_SHARED_MEMORY")
 
     def test_mcp_auto_session_grouping_replay_and_explicit_ids(self):
         def tool(name, **args):

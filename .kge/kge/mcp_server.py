@@ -39,14 +39,19 @@ RESOURCES = [
     }
 ]
 TOOLS = {
-    "kge_preflight": ("Supply the absolute Git checkout as worktree or root. Initialize KGE and return checkout drift, "
+    "kge_preflight": ("Supply the absolute Git checkout as worktree or root. Initialize KGE (auto-seeding missing "
+                      "memory from primary and previous worktrees) and return checkout drift, "
                       "incoming target changes, setup, project guidance, recall, open work and optional symbol impact.",
                       {"worktree": TEXT, "root": TEXT, "prompt": TEXT, "files": STR_LIST,
-                       "dependencies": STR_LIST, "symbol": TEXT}, ("prompt",)),
+                       "dependencies": STR_LIST, "symbol": TEXT,
+                       "seed_from": {"type": "string", "enum": ["auto", "all", "primary", "main", "worktrees", "none"]}},
+                      ("prompt",)),
     "kge_init": ('Use KGE for this project. Prepare local YAML, SQLite, backups and Git exclusions, '
+                 'auto-seed a new worktree from primary and previous worktrees, '
                  'sync recent Git history and import an existing Graphify export if needed. '
                  'Set install_rules only on request to write project agent instructions.',
-                 {"worktree": TEXT, "install_rules": {"type": "boolean", "default": False}}, ()),
+                 {"worktree": TEXT, "install_rules": {"type": "boolean", "default": False},
+                  "seed_from": {"type": "string", "enum": ["auto", "all", "primary", "main", "worktrees", "none"]}}, ()),
     "kge_expand": ("Read a node, inherited directives, live staleness and incident links.",
                    {"slug": TEXT, "max_tokens": BUDGET}, ("slug",)),
     "kge_expand_many": ("Read multiple nodes within one shared context budget.",
@@ -215,7 +220,8 @@ def call_tool(cx, root, name, args):
                 raise ValueError("Worktree mismatch. Use the absolute registered root with --auto-worktree "
                                  "and reconnect after a session write.")
         if name == "kge_init":
-            result = onboarding.initialize(root, index=True, install_rules=args.get("install_rules", False))
+            result = onboarding.initialize(root, index=True, install_rules=args.get("install_rules", False),
+                                           seed_from=args.get("seed_from", "auto"))
             return {**result, "session_id": MCP_SESSION_ID}
         args = {k: v for k, v in args.items() if k != "worktree"}
     if cx is None and name in ("kge_recall", "kge_save", "kge_compress_session", "kge_work_save",

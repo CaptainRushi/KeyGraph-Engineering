@@ -778,8 +778,9 @@ def recall(
         for key in keys:
             notes, scores, node = selected[key]
             entry = anchor_status(node, root, hashes=hashes, anchored_files=anchored_files)
-            if node.get("source") == "primary":
-                entry["source"] = "primary"
+            src = node.get("source")
+            if src in ("primary", "worktree", "history"):
+                entry["source"] = src
             if node.get("archived"):
                 entry["archived"] = True
             if key in superseded:
