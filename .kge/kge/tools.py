@@ -210,41 +210,21 @@ class Tools:
         return source, ""
 
     def _layers(self):
-        """Overlay primary YAML notes for reads only. Local names always win."""
+        """Overlay primary and sibling worktree YAML notes for reads only. Local names always win."""
+        from . import worktree_memory
+
         hot, cold = self.store.load_pair()
-        if self.shared is None or not project_sessions.enabled():
+        if not project.shared_enabled():
             return hot, cold
         try:
-            shared_hot, shared_cold = self.shared.load_pair()
+            sources = worktree_memory.collect_sources(self.root, mode="all", include_history=False)
+            if not sources:
+                return hot, cold
+            merged_hot, merged_cold, _ = worktree_memory.merge_into(hot, cold, sources, for_seed=False)
+            return merged_hot, merged_cold
         except (OSError, ValueError, RuntimeError):
-            print("KGE: primary project memory unavailable, using local memory", file=sys.stderr)
+            print("KGE: sibling project memory unavailable, using local memory", file=sys.stderr)
             return hot, cold
-
-        local_keys = hot["keywords"].keys() | cold["keywords"].keys()
-        local_aliases = hot["aliases"].keys() | cold["aliases"].keys()
-        shared = shared_cold["keywords"] | shared_hot["keywords"]
-        visible = {
-            key for key, node in shared.items()
-            if key not in local_keys and recall.normalize(key) not in local_aliases
-            and not {"private", "worktree-only"}.intersection(node.get("labels", ()))
-        }
-
-        def overlay(local, inherited):
-            keywords = dict(local["keywords"])
-            for key, node in inherited["keywords"].items():
-                if key not in visible:
-                    continue
-                # Sessions, directives and revision history belong to the source checkout.
-                fields = ("ok", "fail", "where", "hash", "line_hash", "window_hash", "labels", "score", "superseded")
-                entry = {field: node[field] for field in fields if field in node}
-                links = {rel: [v for v in values if v in visible or v in local_keys]
-                         for rel, values in node.get("links", {}).items()}
-                keywords[key] = dict(entry, links=links, sessions=[], out=[], source="primary")
-            aliases = {phrase: target for phrase, target in inherited["aliases"].items()
-                       if target in visible and phrase not in local_aliases and phrase not in local_keys}
-            return {**local, "keywords": keywords, "aliases": aliases | local["aliases"]}
-
-        return overlay(hot, shared_hot), overlay(cold, shared_cold)
 
     def _all_memory(self, *, local_only=False):
         if local_only:
@@ -369,7 +349,7 @@ class Tools:
                 except (OSError, ValueError, sqlite3.Error, RuntimeError):
                     semantic_hits = None
             for key in pins:
-                if memory["keywords"].get(key, {}).get("source") == "primary":
+                if memory["keywords"].get(key, {}).get("source") in ("primary", "worktree", "history"):
                     del memory["keywords"][key]
             return recall.recall(
                 memory,
@@ -474,7 +454,7 @@ class Tools:
             node = hot["keywords"].get(key) or cold["keywords"].get(key)
         if node is None:
             return self._get_pin(keyword)
-        if node.get("source") == "primary":
+        if node.get("source") in ("primary", "worktree", "history"):
             pin = self._get_pin(keyword)
             if pin:
                 return pin
@@ -699,6 +679,8 @@ class Tools:
                 node["labels"] = updated
             else:
                 node.pop("labels", None)
+            node.pop("source", None)
+            node.pop("seeded_from", None)
             saved_aliases = [phrase for phrase, target in (cold["aliases"] | hot["aliases"]).items() if target == key]
             snapshot = dict(node)
         self._record_revisions(revisions, default_reason="kge_label")
@@ -776,7 +758,8 @@ class Tools:
             tag_part = f" [{tags}]" if tags else ""
             where = node.get("where", "")
             where_part = f" -> {where}" if where else ""
-            origin = " (primary)" if node.get("source") == "primary" else ""
+            src = node.get("source")
+            origin = f" ({src})" if src in ("primary", "worktree", "history") else ""
             lines.append(f"{key}{tag_part}{where_part}{origin}")
         database = self.root / ".kge" / "memory.sqlite"
         if database.is_file() and not database.is_symlink():
